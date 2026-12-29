@@ -13,7 +13,11 @@ from datastar_py.sse import DatastarEvent
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.broadcast import broadcast_ads_state, broadcast_converter_state
+from app.broadcast import (
+    broadcast_ads_state,
+    broadcast_connection_state,
+    broadcast_converter_state,
+)
 from app.chromecast import ChromecastBackend, build_mobile_url
 from app.converter import ConverterService, save_upload_streaming
 from app.database import Database, MediaFile
@@ -230,6 +234,21 @@ async def desktop_events(request: Request, view: str = "panel") -> DatastarRespo
     elif safe_view == "library":
         initial_events.append(
             SSE.patch_signals(build_converter_signals(_get_db(request).get_active_conversion_job()))
+        )
+    elif safe_view == "settings":
+        settings = _get_db(request).get_settings()
+        initial_events.append(
+            SSE.patch_elements(
+                str(
+                    render_chromecast_section(
+                        cast.get_connection_state(),
+                        cast.get_discovered_devices(),
+                        is_mock=cast.is_mock,
+                        saved_name=settings.get("chromecast_name", ""),
+                        saved_ip=settings.get("chromecast_ip", ""),
+                    )
+                )
+            )
         )
     return DatastarResponse(bus.stream(sub, initial_events=initial_events))
 
@@ -837,12 +856,15 @@ def queue_clear(request: Request) -> DatastarResponse:
 @router.post("/settings/chromecast/discover")
 async def discover_chromecasts(request: Request) -> DatastarResponse:
     cast = _get_cast(request)
+    settings = _get_db(request).get_settings()
     devices = await cast.discover()
     msg = f"Se encontraron {len(devices)} dispositivo(s)."
     html = render_chromecast_section(
         cast.get_connection_state(),
         devices,
         is_mock=cast.is_mock,
+        saved_name=settings.get("chromecast_name", ""),
+        saved_ip=settings.get("chromecast_ip", ""),
         message=msg,
     )
     return DatastarResponse(SSE.patch_elements(str(html)))
@@ -856,24 +878,31 @@ async def connect_chromecast(
 ) -> DatastarResponse:
     cast = _get_cast(request)
     db = _get_db(request)
+    await _get_player(request).cancel_saved_reconnect()
     try:
         info = await cast.connect(name=name or None, host=host or None)
     except RuntimeError as exc:
+        settings = db.get_settings()
         html = render_chromecast_section(
             cast.get_connection_state(),
             cast.get_discovered_devices(),
             is_mock=cast.is_mock,
+            saved_name=settings.get("chromecast_name", ""),
+            saved_ip=settings.get("chromecast_ip", ""),
             message=str(exc),
         )
         return DatastarResponse(SSE.patch_elements(str(html)), status_code=503)
 
     db.set_settings({"chromecast_name": info.name, "chromecast_ip": info.host})
+    broadcast_connection_state(request.app, cast.get_connection_state())
     topbar_html = str(render_topbar_cast_status(cast.get_connection_state()))
     section_html = str(
         render_chromecast_section(
             cast.get_connection_state(),
             cast.get_discovered_devices(),
             is_mock=cast.is_mock,
+            saved_name=info.name,
+            saved_ip=info.host,
             message=f"Conectado a {info.name}.",
         )
     )
@@ -883,13 +912,18 @@ async def connect_chromecast(
 @router.post("/settings/chromecast/disconnect")
 async def disconnect_chromecast(request: Request) -> DatastarResponse:
     cast = _get_cast(request)
+    settings = _get_db(request).get_settings()
+    await _get_player(request).cancel_saved_reconnect()
     await cast.disconnect()
+    broadcast_connection_state(request.app, cast.get_connection_state())
     topbar_html = str(render_topbar_cast_status(cast.get_connection_state()))
     section_html = str(
         render_chromecast_section(
             cast.get_connection_state(),
             cast.get_discovered_devices(),
             is_mock=cast.is_mock,
+            saved_name=settings.get("chromecast_name", ""),
+            saved_ip=settings.get("chromecast_ip", ""),
             message="Chromecast desconectado.",
         )
     )

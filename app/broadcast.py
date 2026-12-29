@@ -15,11 +15,12 @@ from app.ui.desktop.player_bar import (
     render_now_playing_card,
     render_queue_panel,
 )
-from app.ui.desktop.settings_ui import render_ads_pool
+from app.ui.desktop.settings_ui import render_ads_pool, render_chromecast_section
 from app.ui.mobile.ads_view import render_mobile_ads_pool
 from app.ui.mobile.converter_view import render_mobile_converter_content
 from app.ui.mobile.layout import render_mobile_cast_status
 from app.ui.mobile.player_view import render_mobile_now_playing, render_mobile_queue
+from app.ui.mobile.settings_view import render_mobile_chromecast_section
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -74,16 +75,61 @@ def broadcast_player_state(application: FastAPI) -> None:
         )
 
 
+def _broadcast_settings_cast_section(application: FastAPI, conn: ConnectionState) -> None:
+    bus = application.state.event_bus
+    has_desktop = bus.subscriber_count(channel="desktop", view="settings") > 0
+    has_mobile = bus.subscriber_count(channel="mobile", view="settings") > 0
+    if not has_desktop and not has_mobile:
+        return
+    settings = application.state.db.get_settings()
+    saved_name = settings.get("chromecast_name", "")
+    saved_ip = settings.get("chromecast_ip", "")
+    cast = application.state.chromecast
+    devices = cast.get_discovered_devices()
+    if has_desktop:
+        bus.publish_elements(
+            str(
+                render_chromecast_section(
+                    conn,
+                    devices,
+                    is_mock=cast.is_mock,
+                    saved_name=saved_name,
+                    saved_ip=saved_ip,
+                )
+            ),
+            channels={"desktop"},
+            views={"settings"},
+        )
+    if has_mobile:
+        bus.publish_elements(
+            str(
+                render_mobile_chromecast_section(
+                    conn,
+                    devices,
+                    is_mock=cast.is_mock,
+                    saved_name=saved_name,
+                    saved_ip=saved_ip,
+                )
+            ),
+            channels={"mobile"},
+            views={"settings"},
+        )
+
+
 def broadcast_connection_state(application: FastAPI, conn: ConnectionState) -> None:
     """Difunde el estado de conexión Chromecast a las cabeceras de ambos canales."""
     bus = application.state.event_bus
     if bus.subscriber_count() == 0:
         return
-    signals = build_player_signals(application.state.chromecast.get_media_status(), conn)
     bus.publish_elements(str(render_topbar_cast_status(conn)), channels={"desktop"})
     bus.publish_elements(str(render_mobile_cast_status(conn)), channels={"mobile"})
-    bus.publish_signals(signals, channels={"desktop"}, views={"panel"})
-    bus.publish_signals(signals, channels={"mobile"}, views={"player"})
+    _broadcast_settings_cast_section(application, conn)
+    if getattr(application.state, "player", None) is not None:
+        broadcast_player_state(application)
+    else:
+        signals = build_player_signals(application.state.chromecast.get_media_status(), conn)
+        bus.publish_signals(signals, channels={"desktop"}, views={"panel"})
+        bus.publish_signals(signals, channels={"mobile"}, views={"player"})
 
 
 def broadcast_ads_state(application: FastAPI) -> None:

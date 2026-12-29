@@ -197,6 +197,21 @@ async def mobile_events(request: Request, view: str = "player") -> DatastarRespo
         initial.append(
             SSE.patch_signals(build_converter_signals(_get_db(request).get_active_conversion_job()))
         )
+    elif safe_view == "settings":
+        settings = _get_db(request).get_settings()
+        initial.append(
+            SSE.patch_elements(
+                str(
+                    render_mobile_chromecast_section(
+                        cast.get_connection_state(),
+                        cast.get_discovered_devices(),
+                        is_mock=cast.is_mock,
+                        saved_name=settings.get("chromecast_name", ""),
+                        saved_ip=settings.get("chromecast_ip", ""),
+                    )
+                )
+            )
+        )
     return DatastarResponse(bus.stream(sub, initial_events=initial))
 
 
@@ -718,11 +733,14 @@ def mobile_settings(request: Request) -> HTMLResponse:
 @router.post("/settings/chromecast/discover")
 async def mobile_discover_chromecast(request: Request) -> DatastarResponse:
     cast = _get_cast(request)
+    settings = _get_db(request).get_settings()
     devices = await cast.discover()
     html = render_mobile_chromecast_section(
         cast.get_connection_state(),
         devices,
         is_mock=cast.is_mock,
+        saved_name=settings.get("chromecast_name", ""),
+        saved_ip=settings.get("chromecast_ip", ""),
         message=f"Encontrados: {len(devices)}",
     )
     return DatastarResponse(SSE.patch_elements(str(html)))
@@ -735,18 +753,23 @@ async def mobile_connect_chromecast(
     host: str = "",
 ) -> DatastarResponse:
     cast = _get_cast(request)
+    db = _get_db(request)
+    await _get_player(request).cancel_saved_reconnect()
     try:
         info = await cast.connect(name=name or None, host=host or None)
     except RuntimeError as exc:
+        settings = db.get_settings()
         html = render_mobile_chromecast_section(
             cast.get_connection_state(),
             cast.get_discovered_devices(),
             is_mock=cast.is_mock,
+            saved_name=settings.get("chromecast_name", ""),
+            saved_ip=settings.get("chromecast_ip", ""),
             message=str(exc),
         )
         return DatastarResponse(SSE.patch_elements(str(html)), status_code=503)
 
-    _get_db(request).set_settings({"chromecast_name": info.name, "chromecast_ip": info.host})
+    db.set_settings({"chromecast_name": info.name, "chromecast_ip": info.host})
     broadcast_connection_state(request.app, cast.get_connection_state())
     return DatastarResponse(
         [
@@ -757,6 +780,8 @@ async def mobile_connect_chromecast(
                         cast.get_connection_state(),
                         cast.get_discovered_devices(),
                         is_mock=cast.is_mock,
+                        saved_name=info.name,
+                        saved_ip=info.host,
                         message=f"Conectado a {info.name}.",
                     )
                 )
@@ -768,6 +793,8 @@ async def mobile_connect_chromecast(
 @router.post("/settings/chromecast/disconnect")
 async def mobile_disconnect_chromecast(request: Request) -> DatastarResponse:
     cast = _get_cast(request)
+    settings = _get_db(request).get_settings()
+    await _get_player(request).cancel_saved_reconnect()
     await cast.disconnect()
     broadcast_connection_state(request.app, cast.get_connection_state())
     return DatastarResponse(
@@ -779,6 +806,8 @@ async def mobile_disconnect_chromecast(request: Request) -> DatastarResponse:
                         cast.get_connection_state(),
                         cast.get_discovered_devices(),
                         is_mock=cast.is_mock,
+                        saved_name=settings.get("chromecast_name", ""),
+                        saved_ip=settings.get("chromecast_ip", ""),
                         message="Desconectado.",
                     )
                 )

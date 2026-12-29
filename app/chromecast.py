@@ -886,18 +886,32 @@ class PyChromecastController:
         finally:
             browser.stop_discovery()
 
+    def _discover_target_cast(
+        self,
+        name: str | None,
+        host: str | None,
+    ) -> tuple[list[pychromecast.Chromecast], Any]:
+        if name:
+            return pychromecast.get_listed_chromecasts(
+                friendly_names=[name],
+                known_hosts=[host] if host else None,
+                discovery_timeout=5.0,
+            )
+        if host:
+            chromecasts, browser = pychromecast.get_chromecasts(
+                timeout=5.0,
+                known_hosts=[host],
+            )
+            matched = [cast for cast in chromecasts if cast.cast_info.host == host]
+            return (matched or chromecasts), browser
+        return pychromecast.get_chromecasts(timeout=5.0)
+
     def _connect_sync(
         self,
         name: str | None,
         host: str | None,
     ) -> tuple[pychromecast.Chromecast, Any, CastDeviceInfo]:
-        friendly_names = [name] if name else None
-        known_hosts = [host] if host else None
-        chromecasts, browser = pychromecast.get_listed_chromecasts(
-            friendly_names=friendly_names,
-            known_hosts=known_hosts,
-            discovery_timeout=5.0,
-        )
+        chromecasts, browser = self._discover_target_cast(name, host)
         if not chromecasts:
             browser.stop_discovery()
             raise RuntimeError("No se encontró el Chromecast solicitado en la red local.")

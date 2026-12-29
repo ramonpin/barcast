@@ -307,16 +307,49 @@ def _render_device_row(dev: CastDeviceInfo, conn: ConnectionState) -> h.Element:
     ]
 
 
+def _has_device(devices: list[CastDeviceInfo], name: str, ip: str) -> bool:
+    return any((name and dev.name == name) or (ip and dev.host == ip) for dev in devices)
+
+
+def _render_saved_device_row(saved_name: str, saved_ip: str) -> h.Element:
+    q_name = quote(saved_name, safe="")
+    q_host = quote(saved_ip, safe="")
+    action_url = f"/settings/chromecast/connect?name={q_name}&host={q_host}"
+    subtitle = (
+        f"Último dispositivo · {saved_ip}"
+        if saved_name and saved_ip
+        else "Último dispositivo guardado"
+    )
+    return h.div(class_="kv-row")[
+        h.div[
+            h.div(class_="kv-key")[saved_name or saved_ip],
+            h.div(class_="kv-val")[subtitle],
+        ],
+        h.button(
+            type="button",
+            class_="btn btn-primary",
+            **{"data-on:click": f"@post('{action_url}')"},
+        )["Reconectar"],
+    ]
+
+
 def render_chromecast_section(
     conn: ConnectionState,
     devices: list[CastDeviceInfo],
     *,
     is_mock: bool,
+    saved_name: str = "",
+    saved_ip: str = "",
     message: str = "",
 ) -> h.Element:
     """Sección `#chromecast-devices-container` parcheable por SSE."""
     connected = conn.status == "CONNECTED"
     status_label = f"Conectado a {conn.device_name} ({conn.host})" if connected else "Desconectado"
+    show_saved = (
+        not connected
+        and bool(saved_name or saved_ip)
+        and not _has_device(devices, saved_name, saved_ip)
+    )
     return h.div(id="chromecast-devices-container", class_="form-grid")[
         h.div(class_="kv-row")[
             h.span(class_="kv-key")["Estado actual"],
@@ -344,6 +377,7 @@ def render_chromecast_section(
             ),
         ],
         h.div(class_="info-banner")[message] if message else None,
+        _render_saved_device_row(saved_name, saved_ip) if show_saved else None,
         (
             h.div(class_="empty-state")[
                 "Pulsa «Buscar dispositivos» para descubrir Chromecast disponibles en la LAN."
@@ -396,7 +430,13 @@ def render_settings_page(
         ),
         h.section(class_="card", id="chromecast")[
             h.h3(class_="card-title")["Dispositivo Chromecast"],
-            render_chromecast_section(conn, devices, is_mock=is_mock),
+            render_chromecast_section(
+                conn,
+                devices,
+                is_mock=is_mock,
+                saved_name=settings.get("chromecast_name", ""),
+                saved_ip=settings.get("chromecast_ip", ""),
+            ),
         ],
         h.div(class_="panel-grid")[
             h.section(class_="card")[

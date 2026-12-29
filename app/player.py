@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import time
 from collections.abc import Callable, Mapping
@@ -23,6 +24,8 @@ from app.chromecast import (
 )
 from app.database import Database, MediaFile, PlayerStateRow, QueueItem, utc_now_iso
 from app.events import EventBus
+
+logger = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_ERRORS = 3
 MAX_TRACKED_SLOTS = 16
@@ -431,6 +434,7 @@ class PlayerEngine:
         self.fsm_state: PlayerFSMState = PlayerFSMState.STOPPED
         self._lock = asyncio.Lock()
         self._loop_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[bool] | None = None
         self._pending_status_queue: asyncio.Queue[MediaPlaybackStatus] = asyncio.Queue()
         self._wake_event = asyncio.Event()
         self._needs_preload_sync = False
@@ -471,14 +475,61 @@ class PlayerEngine:
         self._needs_preload_sync = True
         self._wake_event.set()
 
-    async def _ensure_connected(self) -> None:
-        if self.chromecast.get_connection_state().status == "CONNECTED":
-            return
+    def _get_saved_chromecast(self) -> tuple[str | None, str | None]:
         settings = self.db.get_settings()
         saved_name = settings.get("chromecast_name", "").strip() or None
         saved_ip = settings.get("chromecast_ip", "").strip() or None
+        return saved_name, saved_ip
+
+    async def reconnect_saved_chromecast(self) -> bool:
+        saved_name, saved_ip = self._get_saved_chromecast()
+        if not saved_name and not saved_ip:
+            return False
+        if self.chromecast.get_connection_state().status == "CONNECTED":
+            return True
+        try:
+            info = await self.chromecast.connect(name=saved_name, host=saved_ip)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "No se pudo reconectar al último Chromecast (%s / %s): %s",
+                saved_name,
+                saved_ip,
+                exc,
+            )
+            return False
+        self.db.set_settings({"chromecast_name": info.name, "chromecast_ip": info.host})
+        return True
+
+    def start_saved_reconnect(self) -> asyncio.Task[bool] | None:
+        saved_name, saved_ip = self._get_saved_chromecast()
+        if not saved_name and not saved_ip:
+            return None
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self.reconnect_saved_chromecast())
+        return self._reconnect_task
+
+    async def cancel_saved_reconnect(self) -> None:
+        if self._reconnect_task is not None:
+            if not self._reconnect_task.done():
+                self._reconnect_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._reconnect_task
+            self._reconnect_task = None
+
+    async def _ensure_connected(self) -> None:
+        if self.chromecast.get_connection_state().status == "CONNECTED":
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            with suppress(asyncio.CancelledError, Exception):
+                await self._reconnect_task
+            if self.chromecast.get_connection_state().status == "CONNECTED":
+                return
+        saved_name, saved_ip = self._get_saved_chromecast()
         if saved_name or saved_ip:
-            await self.chromecast.connect(name=saved_name, host=saved_ip)
+            info = await self.chromecast.connect(name=saved_name, host=saved_ip)
+            self.db.set_settings({"chromecast_name": info.name, "chromecast_ip": info.host})
             return
         if self.chromecast.is_mock:
             await self.chromecast.connect()
@@ -1252,6 +1303,7 @@ class PlayerEngine:
             self._loop_task = asyncio.create_task(self._run_loop())
 
     async def stop_loop(self) -> None:
+        await self.cancel_saved_reconnect()
         if self._loop_task is not None:
             self._loop_task.cancel()
             with suppress(asyncio.CancelledError):

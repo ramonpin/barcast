@@ -249,6 +249,7 @@ def create_app(
 
         player.start_loop()
         converter.start()
+        application.state.chromecast_reconnect_task = player.start_saved_reconnect()
         try:
             yield
         finally:

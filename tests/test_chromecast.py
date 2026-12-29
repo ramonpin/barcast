@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from fastapi.testclient import TestClient
 from pychromecast.controllers.media import MediaStatus
 from pychromecast.controllers.receiver import CastStatus
 from pychromecast.error import RequestFailed
@@ -12,6 +15,7 @@ from pychromecast.error import RequestFailed
 from app import chromecast
 from app.chromecast import (
     DEFAULT_PRELOAD_TIME_SEC,
+    CastDeviceInfo,
     CastQueueItem,
     ConnectionState,
     MediaPlaybackStatus,
@@ -24,6 +28,10 @@ from app.chromecast import (
     extract_slot_id,
     resolve_advertise_host,
 )
+from app.database import Database
+from app.events import EventBus
+from app.main import create_app
+from app.player import PlayerEngine
 
 
 def test_resolve_advertise_host_override_and_udp_fallback() -> None:
@@ -395,3 +403,194 @@ def test_observer_handles_intermediate_idle_with_loading_item_atomically() -> No
     assert after.loading_item_id is None
     assert after.active_slot_id == 2
     assert len(events) == 3
+
+
+def _fake_pychromecast(name: str, host: str) -> Any:
+    return SimpleNamespace(
+        name=name,
+        model_name="Chromecast",
+        uuid=f"uuid-{host}",
+        cast_info=SimpleNamespace(friendly_name=name, host=host, port=8009),
+        wait=lambda timeout=10.0: None,
+    )
+
+
+def test_pychromecast_connect_sync_host_only_and_named(monkeypatch) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    browser = SimpleNamespace(stop_discovery=lambda: None)
+    other = _fake_pychromecast("Cocina", "192.168.1.40")
+    target = _fake_pychromecast("Barra", "192.168.1.50")
+
+    def _fake_get_chromecasts(**kwargs: Any) -> tuple[list[Any], Any]:
+        calls.append(("get_chromecasts", kwargs))
+        return [other, target], browser
+
+    def _fake_get_listed(**kwargs: Any) -> tuple[list[Any], Any]:
+        calls.append(("get_listed_chromecasts", kwargs))
+        return [target], browser
+
+    monkeypatch.setattr(chromecast.pychromecast, "get_chromecasts", _fake_get_chromecasts)
+    monkeypatch.setattr(chromecast.pychromecast, "get_listed_chromecasts", _fake_get_listed)
+
+    ctrl = PyChromecastController()
+    _, _, host_info = ctrl._connect_sync(name=None, host="192.168.1.50")
+    assert host_info.name == "Barra"
+    assert host_info.host == "192.168.1.50"
+    assert calls[0] == ("get_chromecasts", {"timeout": 5.0, "known_hosts": ["192.168.1.50"]})
+
+    _, _, named_info = ctrl._connect_sync(name="Barra", host="192.168.1.50")
+    assert named_info.name == "Barra"
+    assert calls[1] == (
+        "get_listed_chromecasts",
+        {
+            "friendly_names": ["Barra"],
+            "known_hosts": ["192.168.1.50"],
+            "discovery_timeout": 5.0,
+        },
+    )
+
+
+def test_last_chromecast_persists_across_app_restarts(tmp_path: Path) -> None:
+    db_path = tmp_path / "barcast.db"
+
+    app1 = create_app(db_path=db_path, scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app1) as client1:
+        conn = client1.post(
+            "/settings/chromecast/connect",
+            params={"name": "Barra TV", "host": "192.168.1.55"},
+        )
+        assert conn.status_code == 200
+        assert "Conectado a Barra TV" in conn.text
+
+    app2 = create_app(db_path=db_path, scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app2) as client2:
+        desktop_panel = client2.get("/")
+        assert desktop_panel.status_code == 200
+        assert "Chromecast: Barra TV" in desktop_panel.text
+
+        mobile_page = client2.get("/m")
+        assert mobile_page.status_code == 200
+        assert "Barra TV" in mobile_page.text
+
+        settings_page = client2.get("/settings")
+        assert settings_page.status_code == 200
+        assert "Conectado a Barra TV (192.168.1.55)" in settings_page.text
+
+
+def test_startup_reconnect_updates_dhcp_ip(tmp_path: Path) -> None:
+    db_path = tmp_path / "barcast.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.set_settings({"chromecast_name": "Barra TV", "chromecast_ip": "192.168.1.55"})
+
+    mock = MockChromecastController(
+        devices=[
+            CastDeviceInfo(
+                name="Barra TV",
+                host="192.168.1.99",
+                model_name="Mock Chromecast",
+            )
+        ]
+    )
+    app = create_app(db_path=db_path, scan_on_startup=False, chromecast_backend=mock)
+    with TestClient(app) as client:
+        resp = client.get("/settings")
+        assert resp.status_code == 200
+        assert "Conectado a Barra TV (192.168.1.99)" in resp.text
+        assert mock.get_connection_state().host == "192.168.1.99"
+        assert app.state.db.get_settings()["chromecast_ip"] == "192.168.1.99"
+
+
+class _FailingMockCast(MockChromecastController):
+    async def connect(
+        self,
+        name: str | None = None,
+        host: str | None = None,
+    ) -> CastDeviceInfo:
+        _ = name, host
+        raise RuntimeError("No se encontró el Chromecast solicitado en la red local.")
+
+
+def test_unreachable_saved_chromecast_shows_reconnect_and_disconnect_preserves(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "barcast.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.set_settings({"chromecast_name": "Dormitorio", "chromecast_ip": "192.168.1.101"})
+
+    app_fail = create_app(
+        db_path=db_path,
+        scan_on_startup=False,
+        chromecast_backend=_FailingMockCast(),
+    )
+    with TestClient(app_fail) as client:
+        desktop_settings = client.get("/settings")
+        assert desktop_settings.status_code == 200
+        assert app_fail.state.chromecast.get_connection_state().status == "DISCONNECTED"
+        assert "Dormitorio" in desktop_settings.text
+        assert "Reconectar" in desktop_settings.text
+
+        mobile_settings = client.get("/m/settings")
+        assert mobile_settings.status_code == 200
+        assert "Dormitorio" in mobile_settings.text
+        assert "Reconectar" in mobile_settings.text
+
+        disc_empty = client.post("/settings/chromecast/disconnect")
+        assert disc_empty.status_code == 200
+        assert "Reconectar" in disc_empty.text
+        assert app_fail.state.db.get_settings()["chromecast_name"] == "Dormitorio"
+        assert app_fail.state.db.get_settings()["chromecast_ip"] == "192.168.1.101"
+
+    app_ok = create_app(db_path=db_path, scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app_ok) as client:
+        assert client.get("/").status_code == 200
+        disc = client.post("/settings/chromecast/disconnect")
+        assert disc.status_code == 200
+        assert app_ok.state.chromecast.get_connection_state().status == "DISCONNECTED"
+        assert "Dormitorio" in disc.text
+        assert "Conectar" in disc.text
+        saved = app_ok.state.db.get_settings()
+        assert saved["chromecast_name"] == "Dormitorio"
+        assert saved["chromecast_ip"] == "192.168.1.101"
+
+
+class _DelayedMockCast(MockChromecastController):
+    def __init__(self, gate: asyncio.Event) -> None:
+        super().__init__()
+        self._gate = gate
+        self.connect_calls = 0
+
+    async def connect(
+        self,
+        name: str | None = None,
+        host: str | None = None,
+    ) -> CastDeviceInfo:
+        self.connect_calls += 1
+        await self._gate.wait()
+        return await super().connect(name=name, host=host)
+
+
+async def test_ensure_connected_awaits_in_flight_startup_reconnect(tmp_path: Path) -> None:
+    db = Database(tmp_path / "barcast.db")
+    db.init_schema()
+    db.set_settings({"chromecast_name": "Barra TV", "chromecast_ip": "192.168.1.55"})
+
+    gate = asyncio.Event()
+    mock = _DelayedMockCast(gate)
+    engine = PlayerEngine(db=db, chromecast=mock, event_bus=EventBus())
+
+    task = engine.start_saved_reconnect()
+    assert task is not None
+    await asyncio.sleep(0)
+
+    ensure_task = asyncio.create_task(engine._ensure_connected())
+    await asyncio.sleep(0)
+    assert mock.connect_calls == 1
+    assert not ensure_task.done()
+
+    gate.set()
+    await ensure_task
+    assert await task is True
+    assert mock.connect_calls == 1
+    assert mock.get_connection_state().status == "CONNECTED"
