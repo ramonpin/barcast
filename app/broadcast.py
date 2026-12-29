@@ -26,6 +26,22 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 
+def broadcast_player_signals(application: FastAPI) -> None:
+    """Difunde únicamente señales ligeras de telemetría (sin re-renderizar HTML)."""
+    bus = application.state.event_bus
+    has_desktop = bus.subscriber_count(channel="desktop", view="panel") > 0
+    has_mobile = bus.subscriber_count(channel="mobile", view="player") > 0
+    if not has_desktop and not has_mobile:
+        return
+
+    cast = application.state.chromecast
+    signals = build_player_signals(cast.get_media_status(), cast.get_connection_state())
+    if has_desktop:
+        bus.publish_signals(signals, channels={"desktop"}, views={"panel"})
+    if has_mobile:
+        bus.publish_signals(signals, channels={"mobile"}, views={"player"})
+
+
 def broadcast_player_state(application: FastAPI) -> None:
     """Difunde señales, tarjeta en reproducción y cola a `desktop` y `mobile`."""
     bus = application.state.event_bus

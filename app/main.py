@@ -17,6 +17,7 @@ from app.broadcast import (
     broadcast_connection_state,
     broadcast_converter_progress,
     broadcast_converter_state,
+    broadcast_player_signals,
     broadcast_player_state,
 )
 from app.chromecast import (
@@ -195,7 +196,11 @@ def _register_media_routes(application: FastAPI) -> None:
     def serve_thumbnail(request: Request, media_id: int) -> FileResponse:
         db: Database = request.app.state.db
         thumb_path = _resolve_thumb_path(db, media_id)
-        return FileResponse(thumb_path, media_type="image/jpeg")
+        return FileResponse(
+            thumb_path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @application.get("/qr.svg")
     def serve_mobile_qr(request: Request) -> Response:
@@ -235,6 +240,7 @@ def create_app(
             chromecast=cast,
             event_bus=application.state.event_bus,
             on_state_change=lambda: broadcast_player_state(application),
+            on_heartbeat_signals=lambda: broadcast_player_signals(application),
         )
         application.state.player = player
         converter = ConverterService(

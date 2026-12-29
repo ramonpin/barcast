@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS media_files (
 CREATE INDEX IF NOT EXISTS idx_media_stage_type
     ON media_files (stage, media_type);
 
+CREATE INDEX IF NOT EXISTS idx_media_stage_type_title
+    ON media_files (stage, media_type, title COLLATE NOCASE);
+
 CREATE TABLE IF NOT EXISTS playlists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -190,6 +193,169 @@ class MediaFile:
     active: bool
     created_at: str
     updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class MediaPage:
+    """Resultado paginado de `media_files` junto con letras A–Z disponibles."""
+
+    items: list[MediaFile]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    available_letters: tuple[str, ...]
+
+
+MEDIA_SORT_SQL: dict[str, str] = {
+    "title_asc": "title COLLATE NOCASE ASC, id ASC",
+    "title_desc": "title COLLATE NOCASE DESC, id DESC",
+    "newest": "created_at DESC, id DESC",
+    "duration_desc": "COALESCE(duration_sec, -1) DESC, title COLLATE NOCASE ASC",
+    "duration_asc": (
+        "CASE WHEN duration_sec IS NULL THEN 1 ELSE 0 END ASC, "
+        "COALESCE(duration_sec, 0) ASC, title COLLATE NOCASE ASC"
+    ),
+}
+
+_AZ_ORDER: tuple[str, ...] = (
+    "#",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "Ñ",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+)
+
+_ACCENT_VARIANTS: dict[str, str] = {
+    "A": "AaÁáÀàÄäÂâ",
+    "E": "EeÉéÈèËëÊê",
+    "I": "IiÍíÌìÏïÎî",
+    "O": "OoÓóÒòÖöÔô",
+    "U": "UuÚúÙùÜüÛû",
+    "Ñ": "Ññ",
+}
+
+_LETTER_CHARS: dict[str, tuple[str, ...]] = {
+    ltr: tuple(_ACCENT_VARIANTS.get(ltr, f"{ltr}{ltr.lower()}")) for ltr in _AZ_ORDER if ltr != "#"
+}
+_ALL_LETTER_CHARS: tuple[str, ...] = tuple(ch for chars in _LETTER_CHARS.values() for ch in chars)
+_CHAR_TO_AZ: dict[str, str] = {ch: ltr for ltr, chars in _LETTER_CHARS.items() for ch in chars}
+
+
+def _letter_clause(letter: str | None) -> tuple[str, list[object]] | None:
+    if not letter:
+        return None
+    key = letter.strip().upper()
+    if key == "#":
+        placeholders = ",".join("?" for _ in _ALL_LETTER_CHARS)
+        return f"SUBSTR(LTRIM(title), 1, 1) NOT IN ({placeholders})", list(_ALL_LETTER_CHARS)
+    chars = _LETTER_CHARS.get(key)
+    if chars is None:
+        return None
+    placeholders = ",".join("?" for _ in chars)
+    return f"SUBSTR(LTRIM(title), 1, 1) IN ({placeholders})", list(chars)
+
+
+def _append_scalar_filters(
+    clauses: list[str],
+    params: list[object],
+    *,
+    stage: str | None,
+    media_type: str | None,
+    format_status: str | None,
+    active: bool | None,
+    ad_priority: int | None,
+) -> None:
+    pairs: tuple[tuple[str, object | None], ...] = (
+        ("stage", stage),
+        ("media_type", media_type),
+        ("format_status", format_status),
+        ("active", int(active) if active is not None else None),
+        ("ad_priority", ad_priority),
+    )
+    for col, val in pairs:
+        if val is not None:
+            clauses.append(f"{col} = ?")
+            params.append(val)
+
+
+def _build_media_where(
+    *,
+    stage: str | None = None,
+    media_type: str | None = None,
+    format_status: str | None = None,
+    active: bool | None = None,
+    ad_priority: int | None = None,
+    search: str | None = None,
+    letter: str | None = None,
+    exclude_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    _append_scalar_filters(
+        clauses,
+        params,
+        stage=stage,
+        media_type=media_type,
+        format_status=format_status,
+        active=active,
+        ad_priority=ad_priority,
+    )
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        clauses.append("(title LIKE ? COLLATE NOCASE OR filepath LIKE ? COLLATE NOCASE)")
+        params.extend([pattern, pattern])
+    if exclude_ids:
+        sorted_ids = sorted(exclude_ids)
+        placeholders = ",".join("?" for _ in sorted_ids)
+        clauses.append(f"id NOT IN ({placeholders})")
+        params.extend(sorted_ids)
+    letter_spec = _letter_clause(letter)
+    if letter_spec is not None:
+        clauses.append(letter_spec[0])
+        params.extend(letter_spec[1])
+    if not clauses:
+        return "", []
+    return " WHERE " + " AND ".join(clauses), params
+
+
+def _extract_available_letters(
+    conn: sqlite3.Connection,
+    where_sql: str,
+    params: list[object],
+) -> tuple[str, ...]:
+    rows = conn.execute(
+        f"SELECT DISTINCT SUBSTR(LTRIM(title), 1, 1) AS ch FROM media_files{where_sql}",
+        params,
+    ).fetchall()
+    found: set[str] = set()
+    for row in rows:
+        ch = str(row["ch"] or "")
+        found.add(_CHAR_TO_AZ.get(ch, "#") if ch else "#")
+    return tuple(ltr for ltr in _AZ_ORDER if ltr in found)
 
 
 @dataclass(slots=True, frozen=True)
@@ -559,6 +725,99 @@ class Database:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_media(row) for row in rows]
 
+    def list_media_page(
+        self,
+        *,
+        stage: str | None = None,
+        media_type: str | None = None,
+        format_status: str | None = None,
+        active: bool | None = None,
+        ad_priority: int | None = None,
+        search: str | None = None,
+        letter: str | None = None,
+        exclude_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+        sort: str = "title_asc",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> MediaPage:
+        """Devuelve una página de `media_files` junto con letras A–Z disponibles."""
+        safe_page_size = max(1, page_size)
+        order_sql = MEDIA_SORT_SQL.get(sort, MEDIA_SORT_SQL["title_asc"])
+        base_where, base_params = _build_media_where(
+            stage=stage,
+            media_type=media_type,
+            format_status=format_status,
+            active=active,
+            ad_priority=ad_priority,
+            search=search,
+            letter=None,
+            exclude_ids=exclude_ids,
+        )
+        where_sql, params = _build_media_where(
+            stage=stage,
+            media_type=media_type,
+            format_status=format_status,
+            active=active,
+            ad_priority=ad_priority,
+            search=search,
+            letter=letter,
+            exclude_ids=exclude_ids,
+        )
+        with self.connection() as conn:
+            available_letters = _extract_available_letters(conn, base_where, base_params)
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM media_files{where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+            total_pages = max(1, (total + safe_page_size - 1) // safe_page_size)
+            safe_page = max(1, min(page, total_pages))
+            offset = (safe_page - 1) * safe_page_size
+            rows = conn.execute(
+                f"SELECT * FROM media_files{where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                [*params, safe_page_size, offset],
+            ).fetchall()
+        return MediaPage(
+            items=[_row_to_media(row) for row in rows],
+            total=total,
+            page=safe_page,
+            page_size=safe_page_size,
+            total_pages=total_pages,
+            available_letters=available_letters,
+        )
+
+    def list_media_ids(
+        self,
+        *,
+        stage: str | None = None,
+        media_type: str | None = None,
+        format_status: str | None = None,
+        active: bool | None = None,
+        ad_priority: int | None = None,
+        search: str | None = None,
+        letter: str | None = None,
+        exclude_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+        sort: str = "title_asc",
+    ) -> list[int]:
+        """Devuelve los IDs de `media_files` que cumplen el filtro y orden indicados."""
+        order_sql = MEDIA_SORT_SQL.get(sort, MEDIA_SORT_SQL["title_asc"])
+        where_sql, params = _build_media_where(
+            stage=stage,
+            media_type=media_type,
+            format_status=format_status,
+            active=active,
+            ad_priority=ad_priority,
+            search=search,
+            letter=letter,
+            exclude_ids=exclude_ids,
+        )
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM media_files{where_sql} ORDER BY {order_sql}",
+                params,
+            ).fetchall()
+        return [int(row["id"]) for row in rows]
+
     def get_media_by_id(self, media_id: int) -> MediaFile | None:
         """Obtiene un medio por su identificador."""
         with self.connection() as conn:
@@ -772,6 +1031,19 @@ class Database:
             row = conn.execute("SELECT * FROM media_files WHERE id = ?", (media_id,)).fetchone()
         return _row_to_media(row) if row is not None else None
 
+    def set_all_cast_ads_active(self, active: bool) -> int:
+        """Activa o desactiva todos los anuncios en `stage = 'cast' AND media_type = 'ad'`."""
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE media_files
+                SET active = ?, updated_at = ?
+                WHERE stage = 'cast' AND media_type = 'ad'
+                """,
+                (int(active), utc_now_iso()),
+            )
+        return cur.rowcount
+
     # ------------------------------------------------------------------
     # Playlists y playlist_items
     # ------------------------------------------------------------------
@@ -942,6 +1214,92 @@ class Database:
                 )
             return moved
 
+    def get_playlist_media_ids(self, playlist_id: int) -> set[int]:
+        """Devuelve el conjunto de `media_id` ya incluidos en la playlist."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT media_id FROM playlist_items WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchall()
+        return {int(row["media_id"]) for row in rows}
+
+    def add_playlist_items_bulk(
+        self,
+        playlist_id: int,
+        media_ids: list[int],
+        *,
+        skip_duplicates: bool = True,
+    ) -> int:
+        """Inserta múltiples vídeos en una playlist dentro de una sola transacción."""
+        if not media_ids:
+            return 0
+        with self.connection() as conn:
+            seen: set[int] = set()
+            if skip_duplicates:
+                existing = conn.execute(
+                    "SELECT media_id FROM playlist_items WHERE playlist_id = ?",
+                    (playlist_id,),
+                ).fetchall()
+                seen = {int(row["media_id"]) for row in existing}
+            to_insert: list[int] = []
+            for mid in media_ids:
+                if skip_duplicates and mid in seen:
+                    continue
+                seen.add(mid)
+                to_insert.append(mid)
+            if not to_insert:
+                return 0
+            pos_row = conn.execute(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_items WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchone()
+            start_pos = int(pos_row[0]) if pos_row else 0
+            conn.executemany(
+                "INSERT INTO playlist_items (playlist_id, media_id, position) VALUES (?, ?, ?)",
+                [(playlist_id, mid, start_pos + idx) for idx, mid in enumerate(to_insert)],
+            )
+            conn.execute(
+                "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                (utc_now_iso(), playlist_id),
+            )
+        return len(to_insert)
+
+    def clear_playlist_items(self, playlist_id: int) -> int:
+        """Vacía todos los ítems de una playlist."""
+        with self.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM playlist_items WHERE playlist_id = ?",
+                (playlist_id,),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), playlist_id),
+                )
+        return cur.rowcount
+
+    def move_playlist_item_to_top(self, playlist_id: int, item_id: int) -> bool:
+        """Mueve un ítem de la playlist a la posición 0."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC, id ASC",
+                (playlist_id,),
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            if item_id not in ordered or ordered[0] == item_id:
+                return False
+            ordered.remove(item_id)
+            ordered.insert(0, item_id)
+            conn.executemany(
+                "UPDATE playlist_items SET position = ? WHERE id = ?",
+                [(pos, row_id) for pos, row_id in enumerate(ordered)],
+            )
+            conn.execute(
+                "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                (utc_now_iso(), playlist_id),
+            )
+        return True
+
     # ------------------------------------------------------------------
     # Cola activa (`playback_queue`)
     # ------------------------------------------------------------------
@@ -1072,6 +1430,29 @@ class Database:
             ).fetchall()
             ordered = [int(r["id"]) for r in rows]
             return _swap_positions(conn, "playback_queue", ordered, item_id, direction)
+
+    def move_queue_item_after(self, item_id: int, after_item_id: int | None) -> bool:
+        """Mueve un ítem existente justo después de `after_item_id` (o a posición 0)."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playback_queue ORDER BY position ASC, id ASC"
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            if item_id not in ordered or item_id == after_item_id:
+                return False
+            new_order = [row_id for row_id in ordered if row_id != item_id]
+            if after_item_id is not None and after_item_id in new_order:
+                insert_idx = new_order.index(after_item_id) + 1
+            else:
+                insert_idx = 0
+            new_order.insert(insert_idx, item_id)
+            if new_order == ordered:
+                return False
+            conn.executemany(
+                "UPDATE playback_queue SET position = ? WHERE id = ?",
+                [(pos, row_id) for pos, row_id in enumerate(new_order)],
+            )
+        return True
 
     def clear_queue(self, *, keep_item_id: int | None = None) -> int:
         with self.connection() as conn:

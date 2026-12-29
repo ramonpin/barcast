@@ -71,6 +71,7 @@ def render_mobile_shell(
                 ],
             ],
             h.main(class_="mobile-main")[content],
+            h.div(id="mobile-toast", class_="m-toast-host", aria_live="polite"),
             h.nav(class_="bottom-tab-bar", aria_label="Navegación móvil")[
                 *[
                     h.a(

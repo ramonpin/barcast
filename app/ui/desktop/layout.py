@@ -122,6 +122,7 @@ def render_desktop_shell(
                 h.span[f"Modo {mode_label} activo · SQLite3 WAL"],
                 h.span["BarCast v1.0"],
             ],
+            h.div(id="barcast-toast", class_="toast-host", aria_live="polite"),
             render_osk(),
         ],
     ]

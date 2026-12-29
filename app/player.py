@@ -424,12 +424,14 @@ class PlayerEngine:
         *,
         ad_injector: AdInjector | None = None,
         on_state_change: Callable[[], None] | None = None,
+        on_heartbeat_signals: Callable[[], None] | None = None,
     ) -> None:
         self.db = db
         self.chromecast = chromecast
         self.event_bus = event_bus
         self.ad_injector = ad_injector or AdInjector()
         self._on_state_change = on_state_change
+        self._on_heartbeat_signals = on_heartbeat_signals
 
         self.fsm_state: PlayerFSMState = PlayerFSMState.STOPPED
         self._lock = asyncio.Lock()
@@ -456,6 +458,12 @@ class PlayerEngine:
 
     def _notify_ui(self) -> None:
         if self._on_state_change is not None:
+            self._on_state_change()
+
+    def _notify_signals(self) -> None:
+        if self._on_heartbeat_signals is not None:
+            self._on_heartbeat_signals()
+        elif self._on_state_change is not None:
             self._on_state_change()
 
     def _get_current_media_unsafe(self) -> MediaFile | None:
@@ -1276,6 +1284,16 @@ class PlayerEngine:
             self._notify_ui()
         return moved
 
+    def move_queue_item_next(self, item_id: int) -> bool:
+        state = self.db.get_player_state()
+        if item_id == state.current_queue_item_id:
+            return False
+        moved = self.db.move_queue_item_after(item_id, state.current_queue_item_id)
+        if moved:
+            self.request_preload_sync()
+            self._notify_ui()
+        return moved
+
     def shuffle_queue(self) -> list[QueueItem]:
         state = self.db.get_player_state()
         items = self.db.shuffle_queue_after(state.current_queue_item_id)
@@ -1324,7 +1342,7 @@ class PlayerEngine:
         }:
             await self.process_media_status(status)
         if self._has_active_player_subscribers() and status.player_state in {"PLAYING", "PAUSED"}:
-            self._notify_ui()
+            self._notify_signals()
 
     async def _run_loop(self) -> None:
         self._last_heartbeat_at = time.monotonic()
