@@ -1,0 +1,873 @@
+"""Motor autónomo de reproducción (FSM), crash recovery e inyector de anuncios."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+
+from app.chromecast import (
+    ChromecastBackend,
+    MediaPlaybackStatus,
+    build_server_base_url,
+)
+from app.database import Database, MediaFile, PlayerStateRow, QueueItem, utc_now_iso
+from app.events import EventBus
+
+MAX_CONSECUTIVE_ERRORS = 3
+
+
+class PlayerFSMState(StrEnum):
+    """Estados explícitos de la máquina de estados del reproductor."""
+
+    STOPPED = "STOPPED"
+    LOADING = "LOADING"
+    PLAYING = "PLAYING"
+    PAUSED = "PAUSED"
+    ADVANCING = "ADVANCING"
+    RECONNECTING = "RECONNECTING"
+
+
+@dataclass(slots=True, frozen=True)
+class CrashRecoveryReport:
+    """Resumen de la recuperación automática ejecutada en el `lifespan`."""
+
+    removed_tmp_files: int
+    failed_jobs: int
+    queue_items_restored: int
+
+
+def _unlink_matching(directory: Path, pattern: str) -> int:
+    if not directory.is_dir():
+        return 0
+    removed = 0
+    for candidate in directory.glob(pattern):
+        if candidate.is_file():
+            try:
+                candidate.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def run_crash_recovery(db: Database) -> CrashRecoveryReport:
+    """Limpia temporales huérfanos, recupera jobs `running` y valida estado persistido."""
+    settings = db.get_settings()
+    removed_tmp = 0
+    for key in ("videos_cast_folder", "ads_cast_folder"):
+        removed_tmp += _unlink_matching(Path(settings[key]), "*.tmp.mp4")
+    for key in ("videos_raw_folder", "ads_raw_folder"):
+        removed_tmp += _unlink_matching(Path(settings[key]), "*.upload.tmp")
+
+    failed_jobs = db.recover_running_conversion_jobs()
+    queue = db.list_queue()
+    state = db.get_player_state()
+    if state.current_queue_item_id is not None:
+        valid_ids = {item.id for item in queue}
+        if state.current_queue_item_id not in valid_ids:
+            db.update_player_state(
+                current_queue_item_id=None,
+                current_media_id=None,
+                current_is_ad=False,
+            )
+
+    return CrashRecoveryReport(
+        removed_tmp_files=removed_tmp,
+        failed_jobs=failed_jobs,
+        queue_items_restored=len(queue),
+    )
+
+
+# ------------------------------------------------------------------
+# Utilidades de parsing y reglas de anuncios
+# ------------------------------------------------------------------
+
+
+def _parse_int(raw: str | None, default: int, *, minimum: int = 0) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def _parse_signed_int(raw: str | None, default: int, *, low: int, high: int) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+def parse_hhmm(raw: str | None) -> int | None:
+    """Convierte `HH:MM` a minutos desde medianoche (`0..1439`)."""
+    if not raw or ":" not in raw:
+        return None
+    parts = raw.strip().split(":", 1)
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def is_within_schedule(settings: Mapping[str, str], now: datetime) -> bool:
+    """Evalúa horario comercial con soporte explícito para cruce de medianoche."""
+    if settings.get("ads_schedule_enabled", "0") != "1":
+        return True
+    start = parse_hhmm(settings.get("ads_schedule_start", "18:00"))
+    end = parse_hhmm(settings.get("ads_schedule_end", "02:30"))
+    if start is None or end is None:
+        return True
+    cur = now.hour * 60 + now.minute
+    if start <= end:
+        return start <= cur <= end
+    return cur >= start or cur <= end
+
+
+def passes_short_video_rule(
+    settings: Mapping[str, str],
+    finished_duration_sec: float | None,
+) -> bool:
+    """Devuelve False si el vídeo terminado es más corto que el umbral configurado."""
+    if settings.get("ads_skip_short_videos_enabled", "0") != "1":
+        return True
+    if finished_duration_sec is None:
+        return True
+    threshold = _parse_int(settings.get("ads_short_video_max_sec"), 120, minimum=0)
+    return finished_duration_sec >= threshold
+
+
+def passes_cooldown(
+    settings: Mapping[str, str],
+    state: PlayerStateRow,
+    now: datetime,
+) -> bool:
+    """Valida el enfriamiento mínimo por número de vídeos y por minutos."""
+    min_videos = _parse_int(settings.get("ads_cooldown_videos"), 0, minimum=0)
+    if min_videos > 0 and state.videos_since_last_ad < min_videos:
+        return False
+
+    min_minutes = _parse_int(settings.get("ads_cooldown_min"), 0, minimum=0)
+    if min_minutes > 0 and state.last_ad_at is not None:
+        last_dt = _parse_iso_dt(state.last_ad_at)
+        if last_dt is not None:
+            elapsed_min = (now - last_dt).total_seconds() / 60.0
+            if elapsed_min < min_minutes:
+                return False
+    return True
+
+
+def _weighted_ad_ids(ads: list[MediaFile]) -> list[int]:
+    weighted: list[int] = []
+    for ad in ads:
+        weight = ad.ad_priority if ad.ad_priority in (1, 2, 3) else 2
+        weighted.extend([ad.id] * weight)
+    return weighted
+
+
+def _parse_bag(raw_json: str, valid_ids: set[int]) -> list[int]:
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [int(item) for item in parsed if isinstance(item, int) and item in valid_ids]
+
+
+class AdInjector:
+    """Motor de reglas y selección ponderada/bolsa barajada de anuncios."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        self._rng: random.Random = rng or random.Random()
+
+    def _mode_triggers(
+        self,
+        settings: Mapping[str, str],
+        state: PlayerStateRow,
+        now: datetime,
+    ) -> bool:
+        mode = settings.get("ads_mode", "every_n")
+        if mode == "manual_only":
+            return False
+        if mode == "every_n":
+            every_n = _parse_int(settings.get("ads_every_n"), 3, minimum=1)
+            return state.videos_since_last_ad >= every_n
+        if mode == "interval_min":
+            interval_min = _parse_int(settings.get("ads_interval_min"), 15, minimum=1)
+            if state.last_ad_at is None:
+                return True
+            last_dt = _parse_iso_dt(state.last_ad_at)
+            if last_dt is None:
+                return True
+            return (now - last_dt).total_seconds() / 60.0 >= interval_min
+        if mode == "probability":
+            prob = _parse_signed_int(settings.get("ads_probability"), 25, low=0, high=100)
+            return self._rng.uniform(0.0, 100.0) < prob
+        return False
+
+    def should_trigger_break(
+        self,
+        settings: Mapping[str, str],
+        state: PlayerStateRow,
+        *,
+        finished_duration_sec: float | None,
+        now: datetime | None = None,
+    ) -> int:
+        """Devuelve cuántos anuncios disparar al terminar el vídeo actual (`0` = ninguno)."""
+        if settings.get("ads_enabled", "1") != "1":
+            return 0
+        current_dt = now or self._clock()
+        if not is_within_schedule(settings, current_dt):
+            return 0
+        if not passes_short_video_rule(settings, finished_duration_sec):
+            return 0
+        if not passes_cooldown(settings, state, current_dt):
+            return 0
+        if not self._mode_triggers(settings, state, current_dt):
+            return 0
+        return _parse_int(settings.get("ads_count_per_break"), 1, minimum=1)
+
+    def _pop_from_bag(
+        self,
+        bag: list[int],
+        ads: list[MediaFile],
+        last_ad_id: int | None,
+    ) -> tuple[int, list[int]]:
+        if not bag:
+            bag = _weighted_ad_ids(ads)
+            self._rng.shuffle(bag)
+        if last_ad_id is not None and len(ads) > 1 and bag[0] == last_ad_id:
+            for idx in range(1, len(bag)):
+                if bag[idx] != last_ad_id:
+                    bag[0], bag[idx] = bag[idx], bag[0]
+                    break
+        chosen = bag.pop(0)
+        return chosen, bag
+
+    def pick_next_ad(
+        self,
+        db: Database,
+        settings: Mapping[str, str],
+        state: PlayerStateRow,
+        *,
+        last_ad_id: int | None = None,
+    ) -> tuple[MediaFile | None, str]:
+        """Selecciona el siguiente anuncio activo respetando prioridad y bolsa barajada."""
+        ads = db.list_active_cast_ads()
+        if not ads:
+            return None, "[]"
+
+        by_id = {ad.id: ad for ad in ads}
+        if settings.get("ads_shuffle_bag", "1") == "1":
+            bag = _parse_bag(state.shuffle_bag_json, set(by_id))
+            chosen_id, remaining = self._pop_from_bag(bag, ads, last_ad_id)
+            return by_id[chosen_id], json.dumps(remaining)
+
+        candidates = [ad for ad in ads if ad.id != last_ad_id] if len(ads) > 1 else ads
+        weighted = _weighted_ad_ids(candidates)
+        chosen_id = self._rng.choice(weighted)
+        return by_id[chosen_id], state.shuffle_bag_json
+
+
+def project_upcoming_ads(
+    queue: list[QueueItem],
+    current_item_id: int | None,
+    settings: Mapping[str, str],
+    state: PlayerStateRow,
+    active_ads_count: int,
+) -> dict[int, int]:
+    """Proyecta de forma determinista `{queue_item_id: num_anuncios}` en modo `every_n`."""
+    if (
+        active_ads_count <= 0
+        or settings.get("ads_enabled", "1") != "1"
+        or settings.get("ads_mode", "every_n") != "every_n"
+    ):
+        return {}
+
+    every_n = _parse_int(settings.get("ads_every_n"), 3, minimum=1)
+    per_break = _parse_int(settings.get("ads_count_per_break"), 1, minimum=1)
+    counter = state.videos_since_last_ad
+    projections: dict[int, int] = {}
+
+    start_idx = 0
+    if current_item_id is not None:
+        for idx, item in enumerate(queue):
+            if item.id == current_item_id:
+                start_idx = idx
+                break
+
+    for item in queue[start_idx:]:
+        if item.source == "ad_manual" or item.media.media_type == "ad":
+            counter = 0
+            continue
+        counter += 1
+        if counter >= every_n:
+            projections[item.id] = per_break
+            counter = 0
+
+    return projections
+
+
+def describe_ad_status(
+    settings: Mapping[str, str],
+    state: PlayerStateRow,
+    active_ads_count: int,
+) -> str:
+    """Devuelve un resumen corto del estado del motor de anuncios para la UI."""
+    if settings.get("ads_enabled", "1") != "1":
+        return "Anuncios desactivados"
+    if active_ads_count == 0:
+        return "Sin anuncios activos en cast/"
+    mode = settings.get("ads_mode", "every_n")
+    if mode == "every_n":
+        every_n = _parse_int(settings.get("ads_every_n"), 3, minimum=1)
+        remaining = max(0, every_n - state.videos_since_last_ad)
+        return (
+            "Próximo anuncio: al terminar" if remaining <= 1 else f"Anuncio en {remaining} vídeos"
+        )
+    if mode == "interval_min":
+        return f"Modo intervalo ({settings.get('ads_interval_min', '15')} min)"
+    if mode == "probability":
+        return f"Modo probabilidad ({settings.get('ads_probability', '25')}%)"
+    return "Anuncios: solo manual"
+
+
+# ------------------------------------------------------------------
+# Máquina de estados del reproductor (`PlayerEngine`)
+# ------------------------------------------------------------------
+
+
+def _clamp_volume(level: float) -> float:
+    return max(0.0, min(1.0, round(float(level), 2)))
+
+
+class PlayerEngine:
+    """Orquesta reproducción autónoma, cola persistida, volumen y anuncios."""
+
+    def __init__(
+        self,
+        db: Database,
+        chromecast: ChromecastBackend,
+        event_bus: EventBus,
+        *,
+        ad_injector: AdInjector | None = None,
+        on_state_change: Callable[[], None] | None = None,
+    ) -> None:
+        self.db = db
+        self.chromecast = chromecast
+        self.event_bus = event_bus
+        self.ad_injector = ad_injector or AdInjector()
+        self._on_state_change = on_state_change
+
+        self.fsm_state: PlayerFSMState = PlayerFSMState.STOPPED
+        self._lock = asyncio.Lock()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._pending_status_queue: asyncio.Queue[MediaPlaybackStatus] = asyncio.Queue()
+
+        self._pre_load_session_id: int | None = None
+        self._active_media_session_id: int | None = None
+        self._handled_finished_session_id: int | None = None
+        self._consecutive_errors = 0
+        self._pending_auto_ads_remaining = 0
+        self._ad_volume_active = False
+        self._last_ad_media_id: int | None = None
+
+    def _notify_ui(self) -> None:
+        if self._on_state_change is not None:
+            self._on_state_change()
+
+    def _get_current_media_unsafe(self) -> MediaFile | None:
+        media_id = self.db.get_player_state().current_media_id
+        return self.db.get_media_by_id(media_id) if media_id is not None else None
+
+    def get_current_media(self) -> MediaFile | None:
+        return self._get_current_media_unsafe()
+
+    def queue_media_status(self, status: MediaPlaybackStatus) -> None:
+        """Encola un evento de `MediaStatusListener` para procesado asíncrono."""
+        self._pending_status_queue.put_nowait(status)
+
+    async def _ensure_connected(self) -> None:
+        if self.chromecast.get_connection_state().status == "CONNECTED":
+            return
+        settings = self.db.get_settings()
+        saved_name = settings.get("chromecast_name", "").strip() or None
+        saved_ip = settings.get("chromecast_ip", "").strip() or None
+        if saved_name or saved_ip:
+            await self.chromecast.connect(name=saved_name, host=saved_ip)
+            return
+        if self.chromecast.is_mock:
+            await self.chromecast.connect()
+            return
+        raise RuntimeError("No hay ningún Chromecast conectado. Selecciona uno en Ajustes.")
+
+    def _require_cast_media(self, media_id: int) -> MediaFile:
+        media = self.db.get_media_by_id(media_id)
+        if media is None:
+            raise LookupError("Medio no encontrado")
+        if media.stage != "cast":
+            raise PermissionError("No se pueden reproducir ni encolar archivos en raw/")
+        return media
+
+    async def _apply_ad_volume_if_needed(self) -> None:
+        settings = self.db.get_settings()
+        if settings.get("ads_volume_adjust_enabled", "1") != "1":
+            return
+        if self._ad_volume_active:
+            return
+        base_vol = self.chromecast.get_media_status().volume_level
+        self.db.update_player_state(base_volume=_clamp_volume(base_vol))
+        delta_pct = _parse_signed_int(settings.get("ads_volume_delta_pct"), -12, low=-50, high=50)
+        target_vol = _clamp_volume(base_vol + (delta_pct / 100.0))
+        await self.chromecast.set_volume(target_vol)
+        self._ad_volume_active = True
+
+    async def _restore_base_volume_if_needed(self) -> None:
+        if not self._ad_volume_active:
+            return
+        base_vol = _clamp_volume(self.db.get_player_state().base_volume)
+        self._ad_volume_active = False
+        if self.chromecast.get_connection_state().status == "CONNECTED":
+            await self.chromecast.set_volume(base_vol)
+
+    async def _launch_media_on_cast(
+        self,
+        media: MediaFile,
+        *,
+        is_ad: bool,
+        queue_item_id: int | None,
+    ) -> None:
+        await self._ensure_connected()
+        if is_ad:
+            await self._apply_ad_volume_if_needed()
+            self._last_ad_media_id = media.id
+        else:
+            await self._restore_base_volume_if_needed()
+
+        settings = self.db.get_settings()
+        base_url = build_server_base_url(
+            settings, target_ip=self.chromecast.get_connection_state().host
+        )
+        stream_url = f"{base_url}/stream/{media.id}"
+        thumb_url = f"{base_url}/thumbs/{media.id}" if media.thumbnail_path else None
+
+        self._pre_load_session_id = self.chromecast.get_media_status().media_session_id
+        self._active_media_session_id = None
+        self.fsm_state = PlayerFSMState.LOADING
+        self.db.update_player_state(
+            current_queue_item_id=queue_item_id,
+            current_media_id=media.id,
+            current_is_ad=is_ad,
+        )
+        await self.chromecast.play_media(
+            stream_url,
+            title=media.title,
+            thumb=thumb_url,
+            duration=media.duration_sec,
+        )
+        post_status = self.chromecast.get_media_status()
+        if post_status.player_state in {"PLAYING", "PAUSED"}:
+            self._active_media_session_id = post_status.media_session_id
+            self.fsm_state = (
+                PlayerFSMState.PLAYING
+                if post_status.player_state == "PLAYING"
+                else PlayerFSMState.PAUSED
+            )
+        self._notify_ui()
+
+    def _find_next_queue_item(self, current_item_id: int | None) -> QueueItem | None:
+        queue = self.db.list_queue()
+        if not queue:
+            return None
+        if current_item_id is None:
+            return queue[0]
+        for idx, item in enumerate(queue):
+            if item.id == current_item_id:
+                return queue[idx + 1] if idx + 1 < len(queue) else None
+        return queue[0]
+
+    def _reload_looping_playlist(self) -> QueueItem | None:
+        state = self.db.get_player_state()
+        if state.active_playlist_id is None:
+            return None
+        playlist = self.db.get_playlist(state.active_playlist_id)
+        if playlist is None or not playlist.loop:
+            return None
+        items = self.db.get_playlist_items(playlist.id)
+        media_ids = [it.media_id for it in items if it.media.stage == "cast"]
+        if not media_ids:
+            return None
+        if playlist.shuffle:
+            random.shuffle(media_ids)
+        new_queue = self.db.replace_queue_from_media_ids(media_ids, source="playlist")
+        return new_queue[0] if new_queue else None
+
+    async def _play_auto_ad(self) -> bool:
+        settings = self.db.get_settings()
+        state = self.db.get_player_state()
+        chosen, new_bag_json = self.ad_injector.pick_next_ad(
+            self.db,
+            settings,
+            state,
+            last_ad_id=self._last_ad_media_id,
+        )
+        if chosen is None:
+            return False
+        self.db.update_player_state(shuffle_bag_json=new_bag_json)
+        await self._launch_media_on_cast(
+            chosen,
+            is_ad=True,
+            queue_item_id=state.current_queue_item_id,
+        )
+        return True
+
+    async def _advance_to_next_queue_item(self) -> None:
+        state = self.db.get_player_state()
+        next_item = self._find_next_queue_item(state.current_queue_item_id)
+        if next_item is None:
+            next_item = self._reload_looping_playlist()
+        if next_item is None:
+            await self._restore_base_volume_if_needed()
+            self.fsm_state = PlayerFSMState.STOPPED
+            self.db.update_player_state(
+                current_queue_item_id=None,
+                current_media_id=None,
+                current_is_ad=False,
+            )
+            self._notify_ui()
+            return
+
+        is_ad = next_item.source == "ad_manual" or next_item.media.media_type == "ad"
+        if is_ad:
+            self.db.update_player_state(
+                videos_since_last_ad=0,
+                last_ad_at=utc_now_iso(),
+            )
+        await self._launch_media_on_cast(
+            next_item.media,
+            is_ad=is_ad,
+            queue_item_id=next_item.id,
+        )
+
+    async def _advance_after_finish(self) -> None:
+        self.fsm_state = PlayerFSMState.ADVANCING
+        state = self.db.get_player_state()
+
+        if state.current_is_ad:
+            if self._pending_auto_ads_remaining > 0:
+                self._pending_auto_ads_remaining -= 1
+                if await self._play_auto_ad():
+                    return
+            await self._restore_base_volume_if_needed()
+            await self._advance_to_next_queue_item()
+            return
+
+        finished_media = self._get_current_media_unsafe()
+        new_count = state.videos_since_last_ad + 1
+        state = self.db.update_player_state(videos_since_last_ad=new_count)
+
+        next_item = self._find_next_queue_item(state.current_queue_item_id)
+        if next_item is not None and next_item.source == "ad_manual":
+            self.db.update_player_state(videos_since_last_ad=0, last_ad_at=utc_now_iso())
+            await self._launch_media_on_cast(
+                next_item.media, is_ad=True, queue_item_id=next_item.id
+            )
+            return
+
+        break_count = self.ad_injector.should_trigger_break(
+            self.db.get_settings(),
+            state,
+            finished_duration_sec=finished_media.duration_sec if finished_media else None,
+        )
+        if break_count > 0:
+            self.db.update_player_state(videos_since_last_ad=0, last_ad_at=utc_now_iso())
+            self._pending_auto_ads_remaining = break_count - 1
+            if await self._play_auto_ad():
+                return
+            self._pending_auto_ads_remaining = 0
+
+        await self._advance_to_next_queue_item()
+
+    def _should_ignore_idle(self, status: MediaPlaybackStatus) -> bool:
+        if self.fsm_state == PlayerFSMState.STOPPED:
+            return True
+        if self.fsm_state == PlayerFSMState.LOADING:
+            if (
+                status.media_session_id is None
+                or status.media_session_id == self._pre_load_session_id
+            ):
+                return True
+        return False
+
+    async def _handle_idle_status(self, status: MediaPlaybackStatus) -> None:
+        if self._should_ignore_idle(status):
+            return
+
+        reason = (status.idle_reason or "").upper()
+        if reason == "FINISHED":
+            if (
+                status.media_session_id is not None
+                and status.media_session_id == self._handled_finished_session_id
+            ):
+                return
+            self._handled_finished_session_id = status.media_session_id
+            await self._advance_after_finish()
+            return
+
+        if reason == "CANCELLED":
+            self._pending_auto_ads_remaining = 0
+            await self._restore_base_volume_if_needed()
+            self.fsm_state = PlayerFSMState.STOPPED
+            self._notify_ui()
+            return
+
+        if reason in {"ERROR", "INTERRUPTED"}:
+            self._consecutive_errors += 1
+            self._pending_auto_ads_remaining = 0
+            await self._restore_base_volume_if_needed()
+            if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                self.fsm_state = PlayerFSMState.STOPPED
+                self._notify_ui()
+                return
+            await self._advance_to_next_queue_item()
+
+    async def process_media_status(self, status: MediaPlaybackStatus) -> None:
+        """Procesa de forma serializada un cambio de estado del Chromecast."""
+        async with self._lock:
+            if status.player_state == "PLAYING":
+                self._active_media_session_id = status.media_session_id
+                self._consecutive_errors = 0
+                self.fsm_state = PlayerFSMState.PLAYING
+                return
+            if status.player_state == "PAUSED":
+                self._active_media_session_id = status.media_session_id
+                self.fsm_state = PlayerFSMState.PAUSED
+                return
+            if status.player_state == "IDLE":
+                await self._handle_idle_status(status)
+
+    # ------------------------------------------------------------------
+    # Acciones públicas invocadas desde rutas HTTP / Datastar
+    # ------------------------------------------------------------------
+
+    async def play_media_now(self, media_id: int) -> MediaFile:
+        async with self._lock:
+            media = self._require_cast_media(media_id)
+            self._pending_auto_ads_remaining = 0
+            self._handled_finished_session_id = None
+            self._consecutive_errors = 0
+            state = self.db.get_player_state()
+            is_ad = media.media_type == "ad"
+            await self._launch_media_on_cast(
+                media,
+                is_ad=is_ad,
+                queue_item_id=state.current_queue_item_id,
+            )
+            return media
+
+    async def activate_playlist(self, playlist_id: int) -> list[QueueItem]:
+        async with self._lock:
+            playlist = self.db.get_playlist(playlist_id)
+            if playlist is None:
+                raise LookupError("Playlist no encontrada")
+            items = self.db.get_playlist_items(playlist_id)
+            media_ids = [it.media_id for it in items if it.media.stage == "cast"]
+            if not media_ids:
+                raise ValueError("La playlist no contiene vídeos listos en cast/")
+            if playlist.shuffle:
+                random.shuffle(media_ids)
+
+            queue = self.db.replace_queue_from_media_ids(media_ids, source="playlist")
+            self.db.update_player_state(active_playlist_id=playlist.id)
+            self._pending_auto_ads_remaining = 0
+            self._handled_finished_session_id = None
+            first = queue[0]
+            await self._launch_media_on_cast(
+                first.media,
+                is_ad=first.media.media_type == "ad",
+                queue_item_id=first.id,
+            )
+            return queue
+
+    def enqueue_media(self, media_id: int) -> QueueItem:
+        media = self._require_cast_media(media_id)
+        item = self.db.enqueue_media(media.id, source="manual")
+        self._notify_ui()
+        return item
+
+    def inject_ad_now(self, ad_media_id: int | None = None) -> QueueItem:
+        """Inserta un anuncio en la siguiente posición sin cortar el vídeo actual."""
+        state = self.db.get_player_state()
+        if ad_media_id is not None:
+            chosen = self._require_cast_media(ad_media_id)
+            if chosen.media_type != "ad":
+                raise ValueError("El elemento seleccionado no es un anuncio")
+        else:
+            chosen_opt, new_bag = self.ad_injector.pick_next_ad(
+                self.db,
+                self.db.get_settings(),
+                state,
+                last_ad_id=self._last_ad_media_id,
+            )
+            if chosen_opt is None:
+                raise ValueError("No hay anuncios activos en media/anuncios/cast/")
+            chosen = chosen_opt
+            self.db.update_player_state(shuffle_bag_json=new_bag)
+
+        item = self.db.insert_queue_after(
+            state.current_queue_item_id,
+            chosen.id,
+            source="ad_manual",
+        )
+        self._notify_ui()
+        return item
+
+    async def skip_next(self) -> None:
+        async with self._lock:
+            self._pending_auto_ads_remaining = 0
+            self._handled_finished_session_id = None
+            await self._restore_base_volume_if_needed()
+            await self._advance_to_next_queue_item()
+
+    async def toggle_pause(self) -> None:
+        async with self._lock:
+            state = self.chromecast.get_media_status().player_state
+            if state == "PLAYING":
+                await self.chromecast.pause()
+                self.fsm_state = PlayerFSMState.PAUSED
+            elif state == "PAUSED":
+                await self.chromecast.play()
+                self.fsm_state = PlayerFSMState.PLAYING
+            self._notify_ui()
+
+    async def stop(self) -> None:
+        async with self._lock:
+            self._pending_auto_ads_remaining = 0
+            await self.chromecast.stop()
+            await self._restore_base_volume_if_needed()
+            self.fsm_state = PlayerFSMState.STOPPED
+            self._notify_ui()
+
+    async def seek(self, position: float) -> None:
+        await self.chromecast.seek(position)
+
+    async def seek_delta(self, delta: float) -> None:
+        status = self.chromecast.get_media_status()
+        await self.chromecast.seek(status.current_time + delta)
+
+    async def set_volume(self, level: float) -> float:
+        actual = await self.chromecast.set_volume(level)
+        if not self._ad_volume_active:
+            self.db.update_player_state(base_volume=_clamp_volume(actual))
+        return actual
+
+    async def step_volume(self, delta_pct: int) -> float:
+        current = self.chromecast.get_media_status().volume_level
+        return await self.set_volume(current + (delta_pct / 100.0))
+
+    async def toggle_mute(self) -> bool:
+        muted = self.chromecast.get_media_status().volume_muted
+        return await self.chromecast.set_volume_muted(not muted)
+
+    def remove_queue_item(self, item_id: int) -> bool:
+        removed = self.db.remove_queue_item(item_id)
+        if removed:
+            self._notify_ui()
+        return removed
+
+    def move_queue_item(self, item_id: int, direction: int) -> bool:
+        moved = self.db.move_queue_item(item_id, direction)
+        if moved:
+            self._notify_ui()
+        return moved
+
+    def shuffle_queue(self) -> list[QueueItem]:
+        state = self.db.get_player_state()
+        items = self.db.shuffle_queue_after(state.current_queue_item_id)
+        self._notify_ui()
+        return items
+
+    def clear_queue(self) -> int:
+        state = self.db.get_player_state()
+        keep = (
+            state.current_queue_item_id
+            if self.fsm_state in {PlayerFSMState.PLAYING, PlayerFSMState.PAUSED}
+            else None
+        )
+        count = self.db.clear_queue(keep_item_id=keep)
+        if keep is None:
+            self.db.update_player_state(active_playlist_id=None, current_queue_item_id=None)
+        self._notify_ui()
+        return count
+
+    # ------------------------------------------------------------------
+    # Bucle de fondo independiente del navegador
+    # ------------------------------------------------------------------
+
+    async def _drain_status_events(self) -> None:
+        while not self._pending_status_queue.empty():
+            try:
+                status = self._pending_status_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            await self.process_media_status(status)
+
+    async def _run_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            await self._drain_status_events()
+            status = self.chromecast.get_media_status()
+            if status.player_state == "IDLE" and self.fsm_state in {
+                PlayerFSMState.PLAYING,
+                PlayerFSMState.PAUSED,
+                PlayerFSMState.LOADING,
+            }:
+                await self.process_media_status(status)
+            if self.event_bus.subscriber_count(view="panel") > 0 and status.player_state in {
+                "PLAYING",
+                "PAUSED",
+            }:
+                self._notify_ui()
+
+    def start_loop(self) -> None:
+        if self._loop_task is None or self._loop_task.done():
+            self._loop_task = asyncio.create_task(self._run_loop())
+
+    async def stop_loop(self) -> None:
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._loop_task
+            self._loop_task = None

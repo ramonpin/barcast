@@ -943,3 +943,97 @@ html[data-ui-mode="16_9_mouse"] .panel-grid {
   font-size: 14px;
 }
 
+/* ------------------------------------------------------------------
+ * Cola activa, Playlists y Gestor de Anuncios (Fase 3)
+ * ------------------------------------------------------------------ */
+
+.queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg-body);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+}
+
+.queue-row.is-current {
+  border-color: var(--accent-emerald);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.queue-row-ad {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.queue-row-projected {
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.05);
+  color: var(--accent-amber);
+}
+
+.queue-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.queue-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.inline-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-form .text-input,
+.inline-form .select-input {
+  flex: 1;
+  min-width: 200px;
+}
+
+.playlist-row {
+  flex-wrap: wrap;
+}
+
+.mode-radio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.radio-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-body);
+  cursor: pointer;
+}
+
+.radio-card.is-active {
+  border-color: var(--accent-amber);
+  background: var(--accent-amber-bg);
+}
+
+.radio-card input[type="radio"] {
+  width: 20px;
+  height: 20px;
+}
+
+.ad-pool-row {
+  flex-wrap: wrap;
+}
+

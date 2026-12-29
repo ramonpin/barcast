@@ -99,6 +99,13 @@ def _render_media_row(item: MediaFile) -> h.Element:
         status_actions.append(
             h.button(
                 type="button",
+                class_="btn",
+                **{"data-on:click": f"@post('/queue/add/{item.id}')"},
+            )["+ Cola"]
+        )
+        status_actions.append(
+            h.button(
+                type="button",
                 class_="btn btn-success",
                 **{"data-on:click": f"@post('/player/play/{item.id}')"},
             )["Reproducir"]

@@ -115,8 +115,8 @@ def test_library_raw_invariant_and_datastar_sse_patches(tmp_path: Path) -> None:
         assert "Rock Listo" in page.text
         assert "Video Crudo Pendiente" in page.text
         assert "Requiere conversión" in page.text
-        # Invariante: ningún archivo raw/ muestra + Cola ni Reproducir
-        assert "+ Cola" not in page.text
+        # Invariante: ítems cast/ sí tienen + Cola y Reproducir; en la vista raw/ nunca aparecen
+        assert "+ Cola" in page.text
         assert "Reproducir</button>" in page.text  # Presente para el ítem cast/
 
         # Filtro vía señales Datastar (como envía datastar.js)

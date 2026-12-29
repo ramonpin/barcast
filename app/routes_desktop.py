@@ -1,4 +1,4 @@
-"""Rutas HTML, control de Chromecast y Datastar SSE exclusivas de escritorio."""
+"""Rutas HTML, control de Chromecast, cola, playlists, anuncios y SSE de escritorio."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ from datastar_py.sse import DatastarEvent
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.chromecast import ChromecastBackend, build_mobile_url, build_server_base_url
+from app.chromecast import ChromecastBackend, build_mobile_url
 from app.database import Database, MediaFile
 from app.events import EventBus
+from app.player import PlayerEngine, describe_ad_status, parse_hhmm
 from app.scanner import ensure_media_directories, scan_all
 from app.ui.desktop.layout import (
     UI_MODE_COOKIE,
@@ -27,25 +28,19 @@ from app.ui.desktop.player_bar import (
     build_player_signals,
     render_now_playing_card,
     render_player_bar_page,
+    render_queue_panel,
 )
-from app.ui.desktop.playlists import render_playlists_page
+from app.ui.desktop.playlists import render_playlist_editor_page, render_playlists_page
 from app.ui.desktop.settings_ui import (
     render_ads_page,
+    render_ads_pool,
     render_chromecast_section,
     render_settings_page,
 )
 
 router = APIRouter()
 VALID_VIEWS = frozenset({"panel", "playlists", "library", "ads", "settings"})
-FOLDER_SETTING_KEYS: tuple[str, ...] = (
-    "videos_raw_folder",
-    "videos_cast_folder",
-    "videos_backup_folder",
-    "ads_raw_folder",
-    "ads_cast_folder",
-    "ads_backup_folder",
-    "thumbnails_folder",
-)
+VALID_AD_MODES = frozenset({"every_n", "interval_min", "probability", "manual_only"})
 
 
 def _get_db(request: Request) -> Database:
@@ -60,11 +55,8 @@ def _get_bus(request: Request) -> EventBus:
     return request.app.state.event_bus
 
 
-def _get_current_media(request: Request) -> MediaFile | None:
-    media_id: int | None = getattr(request.app.state, "current_media_id", None)
-    if media_id is None:
-        return None
-    return _get_db(request).get_media_by_id(media_id)
+def _get_player(request: Request) -> PlayerEngine:
+    return request.app.state.player
 
 
 def _media_root_for(settings: dict[str, str]) -> str:
@@ -91,14 +83,18 @@ def _safe_next_path(raw_next: str) -> str:
     return "/"
 
 
-def _validate_port(raw_port: str) -> int:
+def _validate_int_range(raw: str, *, low: int, high: int, label: str) -> int:
     try:
-        port_num = int(raw_port.strip())
+        num = int(raw.strip())
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Puerto inválido") from exc
-    if not (1 <= port_num <= 65535):
-        raise HTTPException(status_code=422, detail="Puerto fuera de rango (1-65535)")
-    return port_num
+        raise HTTPException(status_code=422, detail=f"{label} inválido") from exc
+    if not (low <= num <= high):
+        raise HTTPException(status_code=422, detail=f"{label} fuera de rango ({low}-{high})")
+    return num
+
+
+def _validate_port(raw_port: str) -> int:
+    return _validate_int_range(raw_port, low=1, high=65535, label="Puerto")
 
 
 def _extract_filter_signals(
@@ -121,15 +117,42 @@ def _extract_filter_signals(
     return raw_search, raw_filter
 
 
-def _player_patch_events(request: Request) -> list[DatastarEvent]:
+def _player_and_queue_events(request: Request) -> list[DatastarEvent]:
+    db = _get_db(request)
     cast = _get_cast(request)
+    player = _get_player(request)
     status = cast.get_media_status()
     conn = cast.get_connection_state()
-    current_media = _get_current_media(request)
+    state = db.get_player_state()
+    settings = db.get_settings()
+    active_ads_count = len(db.list_active_cast_ads())
+    ad_status = describe_ad_status(settings, state, active_ads_count)
     return [
         SSE.patch_signals(build_player_signals(status, conn)),
-        SSE.patch_elements(str(render_now_playing_card(status, conn, current_media))),
+        SSE.patch_elements(
+            str(
+                render_now_playing_card(
+                    status,
+                    conn,
+                    player.get_current_media(),
+                    ad_status_text=ad_status,
+                )
+            )
+        ),
+        SSE.patch_elements(
+            str(render_queue_panel(db.list_queue(), state, settings, active_ads_count))
+        ),
     ]
+
+
+def _queue_only_event(request: Request) -> DatastarEvent:
+    db = _get_db(request)
+    state = db.get_player_state()
+    settings = db.get_settings()
+    active_ads_count = len(db.list_active_cast_ads())
+    return SSE.patch_elements(
+        str(render_queue_panel(db.list_queue(), state, settings, active_ads_count))
+    )
 
 
 def _render_shell_response(
@@ -157,25 +180,6 @@ def _render_shell_response(
     return HTMLResponse(str(html))
 
 
-async def _ensure_connected_for_play(request: Request) -> None:
-    cast = _get_cast(request)
-    if cast.get_connection_state().status == "CONNECTED":
-        return
-    settings = _get_db(request).get_settings()
-    saved_name = settings.get("chromecast_name", "").strip() or None
-    saved_ip = settings.get("chromecast_ip", "").strip() or None
-    if saved_name or saved_ip:
-        await cast.connect(name=saved_name, host=saved_ip)
-        return
-    if cast.is_mock:
-        await cast.connect()
-        return
-    raise HTTPException(
-        status_code=409,
-        detail="No hay ningún Chromecast conectado. Selecciona uno en Ajustes.",
-    )
-
-
 # ------------------------------------------------------------------
 # Stream SSE por vista
 # ------------------------------------------------------------------
@@ -188,7 +192,7 @@ async def desktop_events(request: Request, view: str = "panel") -> DatastarRespo
     cast = _get_cast(request)
     sub = bus.subscribe("desktop", safe_view)
 
-    initial_events = [
+    initial_events: list[DatastarEvent] = [
         SSE.patch_elements(str(render_topbar_cast_status(cast.get_connection_state())))
     ]
     if safe_view == "panel":
@@ -209,12 +213,17 @@ async def desktop_events(request: Request, view: str = "panel") -> DatastarRespo
 def desktop_panel(request: Request) -> HTMLResponse:
     db = _get_db(request)
     cast = _get_cast(request)
+    player = _get_player(request)
     settings = db.get_settings()
     signals_json, content = render_player_bar_page(
         status=cast.get_media_status(),
         conn=cast.get_connection_state(),
-        current_media=_get_current_media(request),
+        state=db.get_player_state(),
+        current_media=player.get_current_media(),
+        queue=db.list_queue(),
         cast_items=db.list_media(stage="cast"),
+        active_ads=db.list_active_cast_ads(),
+        settings=settings,
         mobile_url=build_mobile_url(settings),
         is_mock=cast.is_mock,
     )
@@ -230,14 +239,131 @@ def desktop_panel(request: Request) -> HTMLResponse:
 
 @router.get("/playlists", response_class=HTMLResponse)
 def desktop_playlists(request: Request) -> HTMLResponse:
-    cast_videos = _get_db(request).list_media(stage="cast", media_type="video")
+    db = _get_db(request)
     return _render_shell_response(
         request,
         title="Playlists",
         active_tab="playlists",
         current_path="/playlists",
-        content=render_playlists_page(cast_videos=cast_videos),
+        content=render_playlists_page(
+            playlists=db.list_playlists(),
+            stats=db.get_playlist_stats(),
+            active_playlist_id=db.get_player_state().active_playlist_id,
+        ),
     )
+
+
+@router.post("/playlists")
+def create_playlist(
+    request: Request,
+    name: str = Form(...),
+    shuffle: str | None = Form(None),
+    loop: str | None = Form(None),
+) -> RedirectResponse:
+    db = _get_db(request)
+    try:
+        playlist = db.create_playlist(name, shuffle=shuffle == "1", loop=loop == "1")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return RedirectResponse(url=f"/playlists/{playlist.id}", status_code=303)
+
+
+@router.get("/playlists/{playlist_id}", response_class=HTMLResponse)
+def desktop_playlist_editor(request: Request, playlist_id: int, saved: str = "") -> HTMLResponse:
+    db = _get_db(request)
+    playlist = db.get_playlist(playlist_id)
+    if playlist is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    return _render_shell_response(
+        request,
+        title=f"Playlist: {playlist.name}",
+        active_tab="playlists",
+        current_path=f"/playlists/{playlist_id}",
+        content=render_playlist_editor_page(
+            playlist=playlist,
+            items=db.get_playlist_items(playlist_id),
+            cast_videos=db.list_media(stage="cast", media_type="video"),
+            saved=saved == "1",
+        ),
+    )
+
+
+@router.post("/playlists/{playlist_id}")
+def update_playlist(
+    request: Request,
+    playlist_id: int,
+    name: str = Form(...),
+    shuffle: str | None = Form(None),
+    loop: str | None = Form(None),
+) -> RedirectResponse:
+    db = _get_db(request)
+    try:
+        updated = db.update_playlist(
+            playlist_id,
+            name=name,
+            shuffle=shuffle == "1",
+            loop=loop == "1",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    return RedirectResponse(url=f"/playlists/{playlist_id}?saved=1", status_code=303)
+
+
+@router.post("/playlists/{playlist_id}/delete")
+def delete_playlist(request: Request, playlist_id: int) -> RedirectResponse:
+    _get_db(request).delete_playlist(playlist_id)
+    return RedirectResponse(url="/playlists", status_code=303)
+
+
+@router.post("/playlists/{playlist_id}/items")
+def add_playlist_item(
+    request: Request,
+    playlist_id: int,
+    media_id: int = Form(...),
+) -> RedirectResponse:
+    db = _get_db(request)
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    media = db.get_media_by_id(media_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="Medio no encontrado")
+    if media.stage != "cast":
+        raise HTTPException(status_code=403, detail="No se pueden añadir archivos raw/ a playlists")
+    db.add_playlist_item(playlist_id, media.id)
+    return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
+
+
+@router.post("/playlists/{playlist_id}/items/{item_id}/remove")
+def remove_playlist_item(request: Request, playlist_id: int, item_id: int) -> RedirectResponse:
+    _get_db(request).remove_playlist_item(playlist_id, item_id)
+    return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
+
+
+@router.post("/playlists/{playlist_id}/items/{item_id}/move")
+def move_playlist_item(
+    request: Request,
+    playlist_id: int,
+    item_id: int,
+    direction: int = 0,
+) -> RedirectResponse:
+    _get_db(request).move_playlist_item(playlist_id, item_id, direction)
+    return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
+
+
+@router.post("/playlists/{playlist_id}/activate")
+async def activate_playlist(request: Request, playlist_id: int) -> DatastarResponse:
+    player = _get_player(request)
+    try:
+        await player.activate_playlist(playlist_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DatastarResponse(_player_and_queue_events(request))
 
 
 @router.get("/library", response_class=HTMLResponse)
@@ -261,7 +387,7 @@ def desktop_library(request: Request) -> HTMLResponse:
 
 
 @router.get("/ads", response_class=HTMLResponse)
-def desktop_ads(request: Request) -> HTMLResponse:
+def desktop_ads(request: Request, saved: str = "") -> HTMLResponse:
     db = _get_db(request)
     return _render_shell_response(
         request,
@@ -271,7 +397,100 @@ def desktop_ads(request: Request) -> HTMLResponse:
         content=render_ads_page(
             cast_ads=db.list_media(stage="cast", media_type="ad"),
             settings=db.get_settings(),
+            state=db.get_player_state(),
+            saved=saved == "1",
         ),
+    )
+
+
+@router.post("/ads/settings")
+def save_ads_settings(
+    request: Request,
+    ads_enabled: str | None = Form(None),
+    ads_mode: str = Form("every_n"),
+    ads_every_n: str = Form("3"),
+    ads_count_per_break: str = Form("1"),
+    ads_interval_min: str = Form("15"),
+    ads_probability: str = Form("25"),
+    ads_cooldown_min: str = Form("0"),
+    ads_cooldown_videos: str = Form("0"),
+    ads_shuffle_bag: str | None = Form(None),
+    ads_skip_short_videos_enabled: str | None = Form(None),
+    ads_short_video_max_sec: str = Form("120"),
+    ads_volume_adjust_enabled: str | None = Form(None),
+    ads_volume_delta_pct: str = Form("-12"),
+    ads_schedule_enabled: str | None = Form(None),
+    ads_schedule_start: str = Form("18:00"),
+    ads_schedule_end: str = Form("02:30"),
+) -> RedirectResponse:
+    if ads_mode not in VALID_AD_MODES:
+        raise HTTPException(status_code=422, detail="Modo de anuncios inválido")
+    if parse_hhmm(ads_schedule_start) is None or parse_hhmm(ads_schedule_end) is None:
+        raise HTTPException(status_code=422, detail="Horario inválido (usa formato HH:MM)")
+
+    updates = {
+        "ads_enabled": "1" if ads_enabled == "1" else "0",
+        "ads_mode": ads_mode,
+        "ads_every_n": str(_validate_int_range(ads_every_n, low=1, high=100, label="every_n")),
+        "ads_count_per_break": str(
+            _validate_int_range(ads_count_per_break, low=1, high=10, label="Anuncios por pausa")
+        ),
+        "ads_interval_min": str(
+            _validate_int_range(ads_interval_min, low=1, high=240, label="Intervalo")
+        ),
+        "ads_probability": str(
+            _validate_int_range(ads_probability, low=0, high=100, label="Probabilidad")
+        ),
+        "ads_cooldown_min": str(
+            _validate_int_range(ads_cooldown_min, low=0, high=240, label="Cooldown minutos")
+        ),
+        "ads_cooldown_videos": str(
+            _validate_int_range(ads_cooldown_videos, low=0, high=100, label="Cooldown vídeos")
+        ),
+        "ads_shuffle_bag": "1" if ads_shuffle_bag == "1" else "0",
+        "ads_skip_short_videos_enabled": "1" if ads_skip_short_videos_enabled == "1" else "0",
+        "ads_short_video_max_sec": str(
+            _validate_int_range(ads_short_video_max_sec, low=0, high=3600, label="Umbral corto")
+        ),
+        "ads_volume_adjust_enabled": "1" if ads_volume_adjust_enabled == "1" else "0",
+        "ads_volume_delta_pct": str(
+            _validate_int_range(ads_volume_delta_pct, low=-50, high=50, label="Delta volumen")
+        ),
+        "ads_schedule_enabled": "1" if ads_schedule_enabled == "1" else "0",
+        "ads_schedule_start": ads_schedule_start.strip(),
+        "ads_schedule_end": ads_schedule_end.strip(),
+    }
+    _get_db(request).set_settings(updates)
+    return RedirectResponse(url="/ads?saved=1", status_code=303)
+
+
+@router.post("/ads/{media_id}/toggle")
+def toggle_ad_active(request: Request, media_id: int) -> DatastarResponse:
+    db = _get_db(request)
+    media = db.get_media_by_id(media_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="Anuncio no encontrado")
+    if media.stage != "cast" or media.media_type != "ad":
+        raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
+    db.update_media_ad_options(media.id, active=not media.active)
+    return DatastarResponse(
+        SSE.patch_elements(str(render_ads_pool(db.list_media(stage="cast", media_type="ad"))))
+    )
+
+
+@router.post("/ads/{media_id}/priority")
+def set_ad_priority(request: Request, media_id: int, priority: int) -> DatastarResponse:
+    if priority not in (1, 2, 3):
+        raise HTTPException(status_code=422, detail="Prioridad debe ser 1, 2 o 3")
+    db = _get_db(request)
+    media = db.get_media_by_id(media_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="Anuncio no encontrado")
+    if media.stage != "cast" or media.media_type != "ad":
+        raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
+    db.update_media_ad_options(media.id, ad_priority=priority)
+    return DatastarResponse(
+        SSE.patch_elements(str(render_ads_pool(db.list_media(stage="cast", media_type="ad"))))
     )
 
 
@@ -324,58 +543,58 @@ async def desktop_library_scan(request: Request, signals: ReadSignals) -> Datast
 
 
 # ------------------------------------------------------------------
-# Control de reproducción en vivo (Chromecast)
+# Control de reproducción y cola persistida
 # ------------------------------------------------------------------
 
 
 @router.post("/player/play/{media_id}")
 async def player_play_media(request: Request, media_id: int) -> DatastarResponse:
-    db = _get_db(request)
-    media = db.get_media_by_id(media_id)
-    if media is None:
-        raise HTTPException(status_code=404, detail="Medio no encontrado")
-    if media.stage != "cast":
-        raise HTTPException(status_code=403, detail="No se pueden reproducir archivos en raw/")
+    try:
+        await _get_player(request).play_media_now(media_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DatastarResponse(_player_and_queue_events(request))
 
-    await _ensure_connected_for_play(request)
-    cast = _get_cast(request)
-    settings = db.get_settings()
-    base_url = build_server_base_url(settings, target_ip=cast.get_connection_state().host)
-    stream_url = f"{base_url}/stream/{media.id}"
-    thumb_url = f"{base_url}/thumbs/{media.id}" if media.thumbnail_path else None
 
-    request.app.state.current_media_id = media.id
-    await cast.play_media(
-        stream_url,
-        title=media.title,
-        thumb=thumb_url,
-        duration=media.duration_sec,
-    )
-    return DatastarResponse(_player_patch_events(request))
+@router.post("/player/next")
+async def player_next(request: Request) -> DatastarResponse:
+    await _get_player(request).skip_next()
+    return DatastarResponse(_player_and_queue_events(request))
+
+
+@router.post("/player/inject-ad")
+def player_inject_ad(request: Request, ad_id: int | None = None) -> DatastarResponse:
+    try:
+        _get_player(request).inject_ad_now(ad_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return DatastarResponse(_queue_only_event(request))
 
 
 @router.post("/player/toggle-pause")
 async def player_toggle_pause(request: Request) -> DatastarResponse:
-    cast = _get_cast(request)
-    state = cast.get_media_status().player_state
-    if state == "PLAYING":
-        await cast.pause()
-    elif state == "PAUSED":
-        await cast.play()
-    return DatastarResponse(_player_patch_events(request))
+    await _get_player(request).toggle_pause()
+    return DatastarResponse(_player_and_queue_events(request))
 
 
 @router.post("/player/stop")
 async def player_stop(request: Request) -> DatastarResponse:
-    await _get_cast(request).stop()
-    return DatastarResponse(_player_patch_events(request))
+    await _get_player(request).stop()
+    return DatastarResponse(_player_and_queue_events(request))
 
 
 @router.post("/player/seek-delta")
 async def player_seek_delta(request: Request, delta: float = 0.0) -> DatastarResponse:
+    await _get_player(request).seek_delta(delta)
     cast = _get_cast(request)
-    status = cast.get_media_status()
-    await cast.seek(status.current_time + delta)
     return DatastarResponse(
         SSE.patch_signals(
             build_player_signals(cast.get_media_status(), cast.get_connection_state())
@@ -389,12 +608,12 @@ async def player_seek(
     signals: ReadSignals,
     position: float | None = None,
 ) -> DatastarResponse:
-    cast = _get_cast(request)
     target = position
     if target is None and isinstance(signals, dict) and signals.get("currentTime") is not None:
         target = float(signals["currentTime"])
     if target is not None:
-        await cast.seek(target)
+        await _get_player(request).seek(target)
+    cast = _get_cast(request)
     return DatastarResponse(
         SSE.patch_signals(
             build_player_signals(cast.get_media_status(), cast.get_connection_state())
@@ -408,12 +627,12 @@ async def player_set_volume(
     signals: ReadSignals,
     level: int | None = None,
 ) -> DatastarResponse:
-    cast = _get_cast(request)
     pct = level
     if pct is None and isinstance(signals, dict) and signals.get("volumePct") is not None:
         pct = int(round(float(signals["volumePct"])))
     if pct is not None:
-        await cast.set_volume(max(0, min(100, pct)) / 100.0)
+        await _get_player(request).set_volume(max(0, min(100, pct)) / 100.0)
+    cast = _get_cast(request)
     return DatastarResponse(
         SSE.patch_signals(
             build_player_signals(cast.get_media_status(), cast.get_connection_state())
@@ -423,9 +642,8 @@ async def player_set_volume(
 
 @router.post("/player/volume/step")
 async def player_step_volume(request: Request, delta: int = 0) -> DatastarResponse:
+    await _get_player(request).step_volume(delta)
     cast = _get_cast(request)
-    current = cast.get_media_status().volume_level
-    await cast.set_volume(current + (delta / 100.0))
     return DatastarResponse(
         SSE.patch_signals(
             build_player_signals(cast.get_media_status(), cast.get_connection_state())
@@ -435,14 +653,48 @@ async def player_step_volume(request: Request, delta: int = 0) -> DatastarRespon
 
 @router.post("/player/mute")
 async def player_toggle_mute(request: Request) -> DatastarResponse:
+    await _get_player(request).toggle_mute()
     cast = _get_cast(request)
-    muted = cast.get_media_status().volume_muted
-    await cast.set_volume_muted(not muted)
     return DatastarResponse(
         SSE.patch_signals(
             build_player_signals(cast.get_media_status(), cast.get_connection_state())
         )
     )
+
+
+@router.post("/queue/add/{media_id}")
+def queue_add(request: Request, media_id: int) -> DatastarResponse:
+    try:
+        _get_player(request).enqueue_media(media_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return DatastarResponse(_queue_only_event(request))
+
+
+@router.post("/queue/{item_id}/remove")
+def queue_remove(request: Request, item_id: int) -> DatastarResponse:
+    _get_player(request).remove_queue_item(item_id)
+    return DatastarResponse(_queue_only_event(request))
+
+
+@router.post("/queue/{item_id}/move")
+def queue_move(request: Request, item_id: int, direction: int = 0) -> DatastarResponse:
+    _get_player(request).move_queue_item(item_id, direction)
+    return DatastarResponse(_queue_only_event(request))
+
+
+@router.post("/queue/shuffle")
+def queue_shuffle(request: Request) -> DatastarResponse:
+    _get_player(request).shuffle_queue()
+    return DatastarResponse(_queue_only_event(request))
+
+
+@router.post("/queue/clear")
+def queue_clear(request: Request) -> DatastarResponse:
+    _get_player(request).clear_queue()
+    return DatastarResponse(_queue_only_event(request))
 
 
 # ------------------------------------------------------------------

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import sqlite3
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
@@ -191,29 +192,210 @@ class MediaFile:
     updated_at: str
 
 
-def _row_to_media(row: sqlite3.Row) -> MediaFile:
+@dataclass(slots=True, frozen=True)
+class Playlist:
+    """Representación tipada de una fila en `playlists`."""
+
+    id: int
+    name: str
+    shuffle: bool
+    loop: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class PlaylistItem:
+    """Ítem ordenado de una playlist junto con los datos de `media_files`."""
+
+    id: int
+    playlist_id: int
+    media_id: int
+    position: int
+    media: MediaFile
+
+
+@dataclass(slots=True, frozen=True)
+class QueueItem:
+    """Ítem ordenado de la cola activa `playback_queue`."""
+
+    id: int
+    media_id: int
+    position: int
+    source: str
+    added_at: str
+    media: MediaFile
+
+
+@dataclass(slots=True, frozen=True)
+class PlayerStateRow:
+    """Estado persistido único (`id = 1`) en `player_state`."""
+
+    active_playlist_id: int | None
+    current_queue_item_id: int | None
+    current_media_id: int | None
+    current_is_ad: bool
+    base_volume: float
+    videos_since_last_ad: int
+    last_ad_at: str | None
+    shuffle_bag_json: str
+    updated_at: str
+
+
+_UNSET: object = object()
+
+
+def _row_to_media(row: sqlite3.Row, *, prefix: str = "") -> MediaFile:
     return MediaFile(
+        id=int(row[f"{prefix}id"]),
+        title=str(row[f"{prefix}title"]),
+        filepath=str(row[f"{prefix}filepath"]),
+        stage=str(row[f"{prefix}stage"]),
+        media_type=str(row[f"{prefix}media_type"]),
+        file_size=int(row[f"{prefix}file_size"]),
+        file_mtime=float(row[f"{prefix}file_mtime"]),
+        duration_sec=(
+            float(row[f"{prefix}duration_sec"])
+            if row[f"{prefix}duration_sec"] is not None
+            else None
+        ),
+        width=int(row[f"{prefix}width"]) if row[f"{prefix}width"] is not None else None,
+        height=int(row[f"{prefix}height"]) if row[f"{prefix}height"] is not None else None,
+        video_codec=(
+            str(row[f"{prefix}video_codec"]) if row[f"{prefix}video_codec"] is not None else None
+        ),
+        pix_fmt=str(row[f"{prefix}pix_fmt"]) if row[f"{prefix}pix_fmt"] is not None else None,
+        audio_codec=(
+            str(row[f"{prefix}audio_codec"]) if row[f"{prefix}audio_codec"] is not None else None
+        ),
+        faststart=bool(row[f"{prefix}faststart"]),
+        thumbnail_path=(
+            str(row[f"{prefix}thumbnail_path"])
+            if row[f"{prefix}thumbnail_path"] is not None
+            else None
+        ),
+        format_status=str(row[f"{prefix}format_status"]),
+        ad_priority=int(row[f"{prefix}ad_priority"]),
+        active=bool(row[f"{prefix}active"]),
+        created_at=str(row[f"{prefix}created_at"]),
+        updated_at=str(row[f"{prefix}updated_at"]),
+    )
+
+
+_MEDIA_JOIN_COLS = """
+    m.id AS m_id,
+    m.title AS m_title,
+    m.filepath AS m_filepath,
+    m.stage AS m_stage,
+    m.media_type AS m_media_type,
+    m.file_size AS m_file_size,
+    m.file_mtime AS m_file_mtime,
+    m.duration_sec AS m_duration_sec,
+    m.width AS m_width,
+    m.height AS m_height,
+    m.video_codec AS m_video_codec,
+    m.pix_fmt AS m_pix_fmt,
+    m.audio_codec AS m_audio_codec,
+    m.faststart AS m_faststart,
+    m.thumbnail_path AS m_thumbnail_path,
+    m.format_status AS m_format_status,
+    m.ad_priority AS m_ad_priority,
+    m.active AS m_active,
+    m.created_at AS m_created_at,
+    m.updated_at AS m_updated_at
+"""
+
+
+def _row_to_playlist(row: sqlite3.Row) -> Playlist:
+    return Playlist(
         id=int(row["id"]),
-        title=str(row["title"]),
-        filepath=str(row["filepath"]),
-        stage=str(row["stage"]),
-        media_type=str(row["media_type"]),
-        file_size=int(row["file_size"]),
-        file_mtime=float(row["file_mtime"]),
-        duration_sec=float(row["duration_sec"]) if row["duration_sec"] is not None else None,
-        width=int(row["width"]) if row["width"] is not None else None,
-        height=int(row["height"]) if row["height"] is not None else None,
-        video_codec=str(row["video_codec"]) if row["video_codec"] is not None else None,
-        pix_fmt=str(row["pix_fmt"]) if row["pix_fmt"] is not None else None,
-        audio_codec=str(row["audio_codec"]) if row["audio_codec"] is not None else None,
-        faststart=bool(row["faststart"]),
-        thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] is not None else None,
-        format_status=str(row["format_status"]),
-        ad_priority=int(row["ad_priority"]),
-        active=bool(row["active"]),
+        name=str(row["name"]),
+        shuffle=bool(row["shuffle"]),
+        loop=bool(row["loop"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
+
+
+def _row_to_playlist_item(row: sqlite3.Row) -> PlaylistItem:
+    return PlaylistItem(
+        id=int(row["id"]),
+        playlist_id=int(row["playlist_id"]),
+        media_id=int(row["media_id"]),
+        position=int(row["position"]),
+        media=_row_to_media(row, prefix="m_"),
+    )
+
+
+def _row_to_queue_item(row: sqlite3.Row) -> QueueItem:
+    return QueueItem(
+        id=int(row["id"]),
+        media_id=int(row["media_id"]),
+        position=int(row["position"]),
+        source=str(row["source"]),
+        added_at=str(row["added_at"]),
+        media=_row_to_media(row, prefix="m_"),
+    )
+
+
+def _row_to_player_state(row: sqlite3.Row) -> PlayerStateRow:
+    return PlayerStateRow(
+        active_playlist_id=(
+            int(row["active_playlist_id"]) if row["active_playlist_id"] is not None else None
+        ),
+        current_queue_item_id=(
+            int(row["current_queue_item_id"]) if row["current_queue_item_id"] is not None else None
+        ),
+        current_media_id=(
+            int(row["current_media_id"]) if row["current_media_id"] is not None else None
+        ),
+        current_is_ad=bool(row["current_is_ad"]),
+        base_volume=float(row["base_volume"]),
+        videos_since_last_ad=int(row["videos_since_last_ad"]),
+        last_ad_at=str(row["last_ad_at"]) if row["last_ad_at"] is not None else None,
+        shuffle_bag_json=str(row["shuffle_bag_json"] or "[]"),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _renumber_queue(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("SELECT id FROM playback_queue ORDER BY position ASC, id ASC").fetchall()
+    conn.executemany(
+        "UPDATE playback_queue SET position = ? WHERE id = ?",
+        [(idx, int(r["id"])) for idx, r in enumerate(rows)],
+    )
+
+
+def _renumber_playlist_items(conn: sqlite3.Connection, playlist_id: int) -> None:
+    rows = conn.execute(
+        "SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC, id ASC",
+        (playlist_id,),
+    ).fetchall()
+    conn.executemany(
+        "UPDATE playlist_items SET position = ? WHERE id = ?",
+        [(idx, int(r["id"])) for idx, r in enumerate(rows)],
+    )
+
+
+def _swap_positions(
+    conn: sqlite3.Connection,
+    table: str,
+    ordered_ids: list[int],
+    item_id: int,
+    direction: int,
+) -> bool:
+    if item_id not in ordered_ids or direction == 0:
+        return False
+    idx = ordered_ids.index(item_id)
+    target = idx + (-1 if direction < 0 else 1)
+    if not (0 <= target < len(ordered_ids)):
+        return False
+    ordered_ids[idx], ordered_ids[target] = ordered_ids[target], ordered_ids[idx]
+    conn.executemany(
+        f"UPDATE {table} SET position = ? WHERE id = ?",
+        [(pos, row_id) for pos, row_id in enumerate(ordered_ids)],
+    )
+    return True
 
 
 class Database:
@@ -507,3 +689,473 @@ class Database:
         counts["raw_total"] = counts["raw_videos"] + counts["raw_ads"]
         counts["total_cast"] = counts["videos_cast"] + counts["ads_cast"]
         return counts
+
+    def list_active_cast_ads(self) -> list[MediaFile]:
+        """Devuelve los anuncios en `stage='cast'` que están activos."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM media_files
+                WHERE stage = 'cast' AND media_type = 'ad' AND active = 1
+                ORDER BY ad_priority DESC, title COLLATE NOCASE ASC
+                """
+            ).fetchall()
+        return [_row_to_media(row) for row in rows]
+
+    def update_media_ad_options(
+        self,
+        media_id: int,
+        *,
+        active: bool | None = None,
+        ad_priority: int | None = None,
+    ) -> MediaFile | None:
+        """Actualiza `active` y/o `ad_priority` de un anuncio."""
+        updates: list[str] = []
+        params: list[object] = []
+        if active is not None:
+            updates.append("active = ?")
+            params.append(int(active))
+        if ad_priority is not None:
+            if ad_priority not in (1, 2, 3):
+                raise ValueError("ad_priority debe ser 1, 2 o 3")
+            updates.append("ad_priority = ?")
+            params.append(ad_priority)
+        if not updates:
+            return self.get_media_by_id(media_id)
+
+        updates.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(media_id)
+
+        with self.connection() as conn:
+            conn.execute(
+                f"UPDATE media_files SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            row = conn.execute("SELECT * FROM media_files WHERE id = ?", (media_id,)).fetchone()
+        return _row_to_media(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Playlists y playlist_items
+    # ------------------------------------------------------------------
+
+    def list_playlists(self) -> list[Playlist]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM playlists ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+        return [_row_to_playlist(row) for row in rows]
+
+    def get_playlist(self, playlist_id: int) -> Playlist | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        return _row_to_playlist(row) if row is not None else None
+
+    def create_playlist(
+        self,
+        name: str,
+        *,
+        shuffle: bool = False,
+        loop: bool = False,
+    ) -> Playlist:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("El nombre de la playlist no puede estar vacío")
+        now = utc_now_iso()
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO playlists (name, shuffle, loop, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean_name, int(shuffle), int(loop), now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM playlists WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_playlist(row)
+
+    def update_playlist(
+        self,
+        playlist_id: int,
+        *,
+        name: str | None = None,
+        shuffle: bool | None = None,
+        loop: bool | None = None,
+    ) -> Playlist | None:
+        updates: list[str] = []
+        params: list[object] = []
+        if name is not None:
+            clean = name.strip()
+            if not clean:
+                raise ValueError("El nombre de la playlist no puede estar vacío")
+            updates.append("name = ?")
+            params.append(clean)
+        if shuffle is not None:
+            updates.append("shuffle = ?")
+            params.append(int(shuffle))
+        if loop is not None:
+            updates.append("loop = ?")
+            params.append(int(loop))
+        if not updates:
+            return self.get_playlist(playlist_id)
+
+        updates.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(playlist_id)
+
+        with self.connection() as conn:
+            conn.execute(
+                f"UPDATE playlists SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            row = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        return _row_to_playlist(row) if row is not None else None
+
+    def delete_playlist(self, playlist_id: int) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+        return cur.rowcount > 0
+
+    def get_playlist_items(self, playlist_id: int) -> list[PlaylistItem]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT pi.id, pi.playlist_id, pi.media_id, pi.position, {_MEDIA_JOIN_COLS}
+                FROM playlist_items pi
+                JOIN media_files m ON m.id = pi.media_id
+                WHERE pi.playlist_id = ?
+                ORDER BY pi.position ASC, pi.id ASC
+                """,
+                (playlist_id,),
+            ).fetchall()
+        return [_row_to_playlist_item(row) for row in rows]
+
+    def get_playlist_stats(self) -> dict[int, tuple[int, float]]:
+        """Devuelve `{playlist_id: (cantidad_items, duracion_total_seg)}`."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT pi.playlist_id,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(COALESCE(m.duration_sec, 0.0)), 0.0) AS total_dur
+                FROM playlist_items pi
+                JOIN media_files m ON m.id = pi.media_id
+                GROUP BY pi.playlist_id
+                """
+            ).fetchall()
+        return {int(r["playlist_id"]): (int(r["cnt"]), float(r["total_dur"])) for r in rows}
+
+    def add_playlist_item(self, playlist_id: int, media_id: int) -> PlaylistItem:
+        with self.connection() as conn:
+            pos_row = conn.execute(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_items WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchone()
+            next_pos = int(pos_row[0]) if pos_row else 0
+            cur = conn.execute(
+                "INSERT INTO playlist_items (playlist_id, media_id, position) VALUES (?, ?, ?)",
+                (playlist_id, media_id, next_pos),
+            )
+            conn.execute(
+                "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                (utc_now_iso(), playlist_id),
+            )
+            row = conn.execute(
+                f"""
+                SELECT pi.id, pi.playlist_id, pi.media_id, pi.position, {_MEDIA_JOIN_COLS}
+                FROM playlist_items pi
+                JOIN media_files m ON m.id = pi.media_id
+                WHERE pi.id = ?
+                """,
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_playlist_item(row)
+
+    def remove_playlist_item(self, playlist_id: int, item_id: int) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM playlist_items WHERE playlist_id = ? AND id = ?",
+                (playlist_id, item_id),
+            )
+            if cur.rowcount > 0:
+                _renumber_playlist_items(conn, playlist_id)
+                conn.execute(
+                    "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), playlist_id),
+                )
+                return True
+        return False
+
+    def move_playlist_item(self, playlist_id: int, item_id: int, direction: int) -> bool:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC, id ASC",
+                (playlist_id,),
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            moved = _swap_positions(conn, "playlist_items", ordered, item_id, direction)
+            if moved:
+                conn.execute(
+                    "UPDATE playlists SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), playlist_id),
+                )
+            return moved
+
+    # ------------------------------------------------------------------
+    # Cola activa (`playback_queue`)
+    # ------------------------------------------------------------------
+
+    def list_queue(self) -> list[QueueItem]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT q.id, q.media_id, q.position, q.source, q.added_at, {_MEDIA_JOIN_COLS}
+                FROM playback_queue q
+                JOIN media_files m ON m.id = q.media_id
+                ORDER BY q.position ASC, q.id ASC
+                """
+            ).fetchall()
+        return [_row_to_queue_item(row) for row in rows]
+
+    def get_queue_item(self, item_id: int) -> QueueItem | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT q.id, q.media_id, q.position, q.source, q.added_at, {_MEDIA_JOIN_COLS}
+                FROM playback_queue q
+                JOIN media_files m ON m.id = q.media_id
+                WHERE q.id = ?
+                """,
+                (item_id,),
+            ).fetchone()
+        return _row_to_queue_item(row) if row is not None else None
+
+    def enqueue_media(self, media_id: int, *, source: str = "manual") -> QueueItem:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            pos_row = conn.execute(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM playback_queue"
+            ).fetchone()
+            next_pos = int(pos_row[0]) if pos_row else 0
+            cur = conn.execute(
+                """
+                INSERT INTO playback_queue (media_id, position, source, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (media_id, next_pos, source, now),
+            )
+            row = conn.execute(
+                f"""
+                SELECT q.id, q.media_id, q.position, q.source, q.added_at, {_MEDIA_JOIN_COLS}
+                FROM playback_queue q
+                JOIN media_files m ON m.id = q.media_id
+                WHERE q.id = ?
+                """,
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_queue_item(row)
+
+    def insert_queue_after(
+        self,
+        after_item_id: int | None,
+        media_id: int,
+        *,
+        source: str = "ad_manual",
+    ) -> QueueItem:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playback_queue ORDER BY position ASC, id ASC"
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            insert_idx = 0
+            if after_item_id is not None and after_item_id in ordered:
+                insert_idx = ordered.index(after_item_id) + 1
+
+            cur = conn.execute(
+                """
+                INSERT INTO playback_queue (media_id, position, source, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (media_id, insert_idx, source, now),
+            )
+            new_id = int(cur.lastrowid or 0)
+            ordered.insert(insert_idx, new_id)
+            conn.executemany(
+                "UPDATE playback_queue SET position = ? WHERE id = ?",
+                [(pos, row_id) for pos, row_id in enumerate(ordered)],
+            )
+            row = conn.execute(
+                f"""
+                SELECT q.id, q.media_id, q.position, q.source, q.added_at, {_MEDIA_JOIN_COLS}
+                FROM playback_queue q
+                JOIN media_files m ON m.id = q.media_id
+                WHERE q.id = ?
+                """,
+                (new_id,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_queue_item(row)
+
+    def replace_queue_from_media_ids(
+        self,
+        media_ids: list[int],
+        *,
+        source: str = "playlist",
+    ) -> list[QueueItem]:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute("DELETE FROM playback_queue")
+            conn.executemany(
+                """
+                INSERT INTO playback_queue (media_id, position, source, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(mid, idx, source, now) for idx, mid in enumerate(media_ids)],
+            )
+        return self.list_queue()
+
+    def remove_queue_item(self, item_id: int) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM playback_queue WHERE id = ?", (item_id,))
+            if cur.rowcount > 0:
+                _renumber_queue(conn)
+                return True
+        return False
+
+    def move_queue_item(self, item_id: int, direction: int) -> bool:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playback_queue ORDER BY position ASC, id ASC"
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            return _swap_positions(conn, "playback_queue", ordered, item_id, direction)
+
+    def clear_queue(self, *, keep_item_id: int | None = None) -> int:
+        with self.connection() as conn:
+            if keep_item_id is None:
+                cur = conn.execute("DELETE FROM playback_queue")
+                return cur.rowcount
+            cur = conn.execute(
+                "DELETE FROM playback_queue WHERE id != ?",
+                (keep_item_id,),
+            )
+            _renumber_queue(conn)
+            return cur.rowcount
+
+    def shuffle_queue_after(
+        self,
+        current_item_id: int | None,
+        rng: random.Random | None = None,
+    ) -> list[QueueItem]:
+        generator = rng or random.Random()
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM playback_queue ORDER BY position ASC, id ASC"
+            ).fetchall()
+            ordered = [int(r["id"]) for r in rows]
+            if current_item_id is not None and current_item_id in ordered:
+                split = ordered.index(current_item_id) + 1
+                prefix = ordered[:split]
+                suffix = ordered[split:]
+                generator.shuffle(suffix)
+                new_order = prefix + suffix
+            else:
+                new_order = list(ordered)
+                generator.shuffle(new_order)
+            conn.executemany(
+                "UPDATE playback_queue SET position = ? WHERE id = ?",
+                [(pos, row_id) for pos, row_id in enumerate(new_order)],
+            )
+        return self.list_queue()
+
+    # ------------------------------------------------------------------
+    # Estado persistido del reproductor (`player_state`)
+    # ------------------------------------------------------------------
+
+    def get_player_state(self) -> PlayerStateRow:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM player_state WHERE id = 1").fetchone()
+        assert row is not None
+        return _row_to_player_state(row)
+
+    def update_player_state(
+        self,
+        *,
+        active_playlist_id: int | None | object = _UNSET,
+        current_queue_item_id: int | None | object = _UNSET,
+        current_media_id: int | None | object = _UNSET,
+        current_is_ad: bool | object = _UNSET,
+        base_volume: float | object = _UNSET,
+        videos_since_last_ad: int | object = _UNSET,
+        last_ad_at: str | None | object = _UNSET,
+        shuffle_bag_json: str | object = _UNSET,
+    ) -> PlayerStateRow:
+        fields: list[tuple[str, object]] = [
+            ("active_playlist_id", active_playlist_id),
+            ("current_queue_item_id", current_queue_item_id),
+            ("current_media_id", current_media_id),
+            (
+                "current_is_ad",
+                int(bool(current_is_ad)) if current_is_ad is not _UNSET else _UNSET,
+            ),
+            ("base_volume", base_volume),
+            ("videos_since_last_ad", videos_since_last_ad),
+            ("last_ad_at", last_ad_at),
+            ("shuffle_bag_json", shuffle_bag_json),
+        ]
+        updates: list[str] = []
+        params: list[object] = []
+        for col, val in fields:
+            if val is not _UNSET:
+                updates.append(f"{col} = ?")
+                params.append(val)
+        updates.append("updated_at = ?")
+        params.append(utc_now_iso())
+
+        with self.connection() as conn:
+            conn.execute(
+                f"UPDATE player_state SET {', '.join(updates)} WHERE id = 1",
+                params,
+            )
+            row = conn.execute("SELECT * FROM player_state WHERE id = 1").fetchone()
+        assert row is not None
+        return _row_to_player_state(row)
+
+    # ------------------------------------------------------------------
+    # Crash recovery de trabajos de conversión
+    # ------------------------------------------------------------------
+
+    def recover_running_conversion_jobs(
+        self,
+        reason: str = "Interrumpido por reinicio del servidor",
+    ) -> int:
+        """Marca como `failed` los jobs en `running` y restablece `format_status`."""
+        now = utc_now_iso()
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE conversion_jobs
+                SET status = 'failed', error_msg = ?, finished_at = ?
+                WHERE status = 'running'
+                """,
+                (reason, now),
+            )
+            conn.execute(
+                """
+                UPDATE media_files
+                SET format_status = CASE
+                        WHEN stage = 'cast' THEN 'ready'
+                        ELSE 'needs_conversion'
+                    END,
+                    updated_at = ?
+                WHERE format_status = 'converting'
+                """,
+                (now,),
+            )
+        return cur.rowcount
