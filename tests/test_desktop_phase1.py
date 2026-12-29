@@ -117,7 +117,7 @@ def test_library_raw_invariant_and_datastar_sse_patches(tmp_path: Path) -> None:
         assert "Requiere conversión" in page.text
         # Invariante: ningún archivo raw/ muestra + Cola ni Reproducir
         assert "+ Cola" not in page.text
-        assert "Reproducir</button>" not in page.text
+        assert "Reproducir</button>" in page.text  # Presente para el ítem cast/
 
         # Filtro vía señales Datastar (como envía datastar.js)
         signals_param = json.dumps({"search": "Crudo", "filter": "raw"})
@@ -131,6 +131,9 @@ def test_library_raw_invariant_and_datastar_sse_patches(tmp_path: Path) -> None:
         assert "datastar-patch-elements" in list_resp.text
         assert "Video Crudo Pendiente" in list_resp.text
         assert "Rock Listo" not in list_resp.text
+        # En la vista filtrada de raw/ no debe aparecer ningún botón Reproducir ni + Cola
+        assert "Reproducir</button>" not in list_resp.text
+        assert "+ Cola" not in list_resp.text
         # Nunca debe reemplazar el <input> de búsqueda ni el OSK
         assert 'id="library-search"' not in list_resp.text
         assert 'id="barcast-osk"' not in list_resp.text

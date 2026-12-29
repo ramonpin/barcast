@@ -87,21 +87,35 @@ def _render_media_row(item: MediaFile) -> h.Element:
     codecs = f"{(item.video_codec or '—').upper()} / {(item.audio_codec or 'sin audio').upper()}"
     resolution = f"{item.width}x{item.height}" if item.width and item.height else "—"
     thumb_label = "Miniatura JPG" if item.thumbnail_path else "Sin miniatura"
+    thumb_el: h.Node = (
+        h.img(src=f"/thumbs/{item.id}", alt="", class_="media-thumb", loading="lazy")
+        if item.thumbnail_path
+        else h.div(class_="media-thumb thumb-placeholder")["▶"]
+    )
 
     # INVARIANTE: los archivos `raw/` nunca muestran acciones de reproducción ni + Cola.
     status_actions: list[h.Node] = [_status_badge(item)]
     if item.stage == "cast":
-        status_actions.append(h.span(class_="badge badge-stage")["Emisión Fase 2"])
+        status_actions.append(
+            h.button(
+                type="button",
+                class_="btn btn-success",
+                **{"data-on:click": f"@post('/player/play/{item.id}')"},
+            )["Reproducir"]
+        )
 
     return h.div(class_="media-row", data_media_id=str(item.id), data_stage=item.stage)[
-        h.div(class_="media-main")[
-            h.span(class_="media-title")[item.title],
-            h.div(class_="media-meta")[
-                h.span(class_=stage_cls)[f"{type_label} · {stage_label}"],
-                h.span[_format_mb(item.file_size)],
-                h.span[resolution],
-                h.span["faststart" if item.faststart else "sin faststart"],
-                h.span[thumb_label],
+        h.div(class_="media-lead")[
+            thumb_el,
+            h.div(class_="media-main")[
+                h.span(class_="media-title")[item.title],
+                h.div(class_="media-meta")[
+                    h.span(class_=stage_cls)[f"{type_label} · {stage_label}"],
+                    h.span[_format_mb(item.file_size)],
+                    h.span[resolution],
+                    h.span["faststart" if item.faststart else "sin faststart"],
+                    h.span[thumb_label],
+                ],
             ],
         ],
         h.span(class_="media-duration")[_format_duration(item.duration_sec)],

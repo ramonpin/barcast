@@ -1,9 +1,17 @@
-"""Vistas de Anuncios (`/ads`) y Ajustes (`/settings`) para escritorio (Fase 1)."""
+"""Vistas de Anuncios (`/ads`) y Ajustes (`/settings`) para escritorio (Fase 2)."""
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 import htpy as h
 
+from app.chromecast import (
+    CastDeviceInfo,
+    ConnectionState,
+    build_mobile_url,
+    detect_local_ip,
+)
 from app.database import MediaFile
 
 
@@ -79,9 +87,87 @@ def render_ads_page(*, cast_ads: list[MediaFile], settings: dict[str, str]) -> h
     ]
 
 
-def render_settings_page(*, settings: dict[str, str], saved: bool = False) -> h.Node:
-    """Renderiza Ajustes: rutas configuradas y preferencias de interfaz/OSK."""
-    folder_keys: tuple[tuple[str, str], ...] = (
+def _render_device_row(dev: CastDeviceInfo, conn: ConnectionState) -> h.Element:
+    is_current = (
+        conn.status == "CONNECTED" and conn.host == dev.host and conn.device_name == dev.name
+    )
+    q_name = quote(dev.name, safe="")
+    q_host = quote(dev.host, safe="")
+    action_url = f"/settings/chromecast/connect?name={q_name}&host={q_host}"
+    return h.div(class_="kv-row")[
+        h.div[
+            h.div(class_="kv-key")[dev.name],
+            h.div(class_="kv-val")[f"{dev.host}:{dev.port} · {dev.model_name}"],
+        ],
+        (
+            h.span(class_="badge badge-ready")["Conectado"]
+            if is_current
+            else h.button(
+                type="button",
+                class_="btn btn-primary",
+                **{"data-on:click": f"@post('{action_url}')"},
+            )["Conectar"]
+        ),
+    ]
+
+
+def render_chromecast_section(
+    conn: ConnectionState,
+    devices: list[CastDeviceInfo],
+    *,
+    is_mock: bool,
+    message: str = "",
+) -> h.Element:
+    """Sección `#chromecast-devices-container` parcheable por SSE."""
+    connected = conn.status == "CONNECTED"
+    status_label = f"Conectado a {conn.device_name} ({conn.host})" if connected else "Desconectado"
+    return h.div(id="chromecast-devices-container", class_="form-grid")[
+        h.div(class_="kv-row")[
+            h.span(class_="kv-key")["Estado actual"],
+            h.div(class_="header-actions")[
+                h.span(class_="badge badge-remux")["Modo Simulado"] if is_mock else None,
+                h.span(class_="badge badge-ready" if connected else "badge badge-stage")[
+                    status_label
+                ],
+            ],
+        ],
+        h.div(class_="header-actions")[
+            h.button(
+                type="button",
+                class_="btn btn-primary",
+                **{"data-on:click": "@post('/settings/chromecast/discover')"},
+            )["Buscar dispositivos"],
+            (
+                h.button(
+                    type="button",
+                    class_="btn",
+                    **{"data-on:click": "@post('/settings/chromecast/disconnect')"},
+                )["Desconectar"]
+                if connected
+                else None
+            ),
+        ],
+        h.div(class_="info-banner")[message] if message else None,
+        (
+            h.div(class_="empty-state")[
+                "Pulsa «Buscar dispositivos» para descubrir Chromecast disponibles en la LAN."
+            ]
+            if not devices
+            else h.div(class_="kv-list")[*[_render_device_row(dev, conn) for dev in devices]]
+        ),
+    ]
+
+
+def render_settings_page(
+    *,
+    settings: dict[str, str],
+    conn: ConnectionState,
+    devices: list[CastDeviceInfo],
+    is_mock: bool,
+    saved: bool = False,
+) -> h.Node:
+    """Renderiza Ajustes: Chromecast, red/IP anunciada, rutas y preferencias UI/OSK."""
+    folder_fields: tuple[tuple[str, str], ...] = (
         ("Vídeos — raw/", "videos_raw_folder"),
         ("Vídeos — cast/", "videos_cast_folder"),
         ("Vídeos — backup/", "videos_backup_folder"),
@@ -93,13 +179,15 @@ def render_settings_page(*, settings: dict[str, str], saved: bool = False) -> h.
 
     default_mode = settings.get("default_ui_mode", "4_3_touch")
     osk_auto = settings.get("osk_auto_open", "1") == "1"
+    detected_ip = detect_local_ip(settings.get("chromecast_ip") or None)
+    mobile_url = build_mobile_url(settings)
 
     return [
         h.div(class_="page-header")[
             h.div[
                 h.h2(class_="page-title")["Ajustes"],
                 h.p(class_="page-subtitle")[
-                    "Preferencias de interfaz, teclado en pantalla y rutas de medios."
+                    "Dispositivo Chromecast, red anunciada, rutas de medios y preferencias UI/OSK."
                 ],
             ],
         ],
@@ -110,13 +198,65 @@ def render_settings_page(*, settings: dict[str, str], saved: bool = False) -> h.
             if saved
             else None
         ),
+        h.section(class_="card", id="chromecast")[
+            h.h3(class_="card-title")["Dispositivo Chromecast"],
+            render_chromecast_section(conn, devices, is_mock=is_mock),
+        ],
         h.div(class_="panel-grid")[
             h.section(class_="card")[
-                h.h3(class_="card-title")["Interfaz, OSK y puerto"],
+                h.h3(class_="card-title")["Red local e IP anunciada"],
+                h.form(method="post", action="/settings/network", class_="form-grid")[
+                    h.div(class_="form-field")[
+                        h.label(for_="server_advertise_host", class_="form-label")[
+                            "IP/host anunciado (vacío = autodetección UDP)"
+                        ],
+                        h.input(
+                            id="server_advertise_host",
+                            name="server_advertise_host",
+                            type="text",
+                            class_="text-input",
+                            placeholder=f"Autodetectada: {detected_ip}",
+                            value=settings.get("server_advertise_host", ""),
+                            aria_label="IP o host anunciado",
+                            data_osk="text",
+                        ),
+                    ],
+                    h.div(class_="form-field")[
+                        h.label(for_="network_server_port", class_="form-label")[
+                            "Puerto del servidor"
+                        ],
+                        h.div(class_="search-group")[
+                            h.input(
+                                id="network_server_port",
+                                name="server_port",
+                                type="text",
+                                inputmode="numeric",
+                                class_="text-input",
+                                value=settings.get("server_port", "8000"),
+                                aria_label="Puerto del servidor",
+                                data_osk="numeric",
+                            ),
+                            h.button(
+                                type="button",
+                                class_="icon-btn",
+                                data_osk_trigger="network_server_port",
+                                aria_label="Abrir teclado numérico",
+                            )["⌨"],
+                        ],
+                    ],
+                    h.div(class_="kv-row")[
+                        h.span(class_="kv-key")["URL móvil (QR)"],
+                        h.span(class_="kv-val")[mobile_url],
+                    ],
+                    h.div[h.button(type="submit", class_="btn btn-primary")["Guardar red"],],
+                ],
+            ],
+            h.section(class_="card")[
+                h.h3(class_="card-title")["Interfaz y teclado en pantalla (OSK)"],
                 h.form(method="post", action="/settings/ui", class_="form-grid")[
                     h.div(class_="form-field")[
                         h.label(for_="default_ui_mode", class_="form-label")[
-                            "Modo de pantalla por defecto (si el navegador no tiene cookie)"
+                            "Modo de pantalla por defecto (si no hay cookie)"
                         ],
                         h.select(
                             id="default_ui_mode",
@@ -170,21 +310,25 @@ def render_settings_page(*, settings: dict[str, str], saved: bool = False) -> h.
                     ],
                 ],
             ],
-            h.section(class_="card")[
-                h.h3(class_="card-title")["Carpetas configuradas y Chromecast"],
-                h.div(class_="kv-list")[
-                    *[
-                        h.div(class_="kv-row")[
-                            h.span(class_="kv-key")[label],
-                            h.span(class_="kv-val")[settings.get(key, "")],
-                        ]
-                        for label, key in folder_keys
+        ],
+        h.section(class_="card")[
+            h.h3(class_="card-title")["Carpetas configuradas"],
+            h.form(method="post", action="/settings/folders", class_="form-grid")[
+                *[
+                    h.div(class_="form-field")[
+                        h.label(for_=key, class_="form-label")[label],
+                        h.input(
+                            id=key,
+                            name=key,
+                            type="text",
+                            class_="text-input",
+                            value=settings.get(key, ""),
+                            data_osk="text",
+                        ),
                     ]
+                    for label, key in folder_fields
                 ],
-                h.div(class_="info-banner")[
-                    "El descubrimiento y selección de Chromecast, IP anunciada y "
-                    "parámetros avanzados de FFmpeg se integrarán en las Fases 2 y 5."
-                ],
+                h.div[h.button(type="submit", class_="btn btn-primary")["Guardar rutas"],],
             ],
         ],
     ]
