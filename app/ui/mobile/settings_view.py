@@ -6,7 +6,12 @@ from urllib.parse import quote
 
 import htpy as h
 
-from app.chromecast import CastDeviceInfo, ConnectionState, build_mobile_url
+from app.chromecast import (
+    CastDeviceInfo,
+    ConnectionState,
+    build_mobile_url,
+    build_receiver_url,
+)
 
 
 def render_mobile_chromecast_section(
@@ -82,6 +87,7 @@ def render_mobile_settings_page(
     is_mock: bool,
 ) -> h.Node:
     mobile_url = build_mobile_url(settings)
+    receiver_url = build_receiver_url(settings)
     return [
         h.div[
             h.h1(class_="m-page-title")["Ajustes Móvil"],
@@ -90,6 +96,24 @@ def render_mobile_settings_page(
         h.section(class_="m-card")[
             h.span(class_="m-card-title")["Dispositivo Chromecast"],
             render_mobile_chromecast_section(conn, devices, is_mock=is_mock),
+        ],
+        h.section(class_="m-card")[
+            h.span(class_="m-card-title")["Receptor Cast personalizado"],
+            h.form(method="post", action="/m/settings/receiver", class_="m-form")[
+                h.div(class_="m-row")[
+                    h.span(class_="m-row-meta")["URL /receiver"],
+                    h.span(class_="m-row-title")[receiver_url],
+                ],
+                h.input(
+                    name="chromecast_app_id",
+                    type="text",
+                    class_="m-input",
+                    placeholder="App ID (vacío = CC1AD845)",
+                    value=settings.get("chromecast_app_id", ""),
+                    aria_label="Application ID del receptor personalizado",
+                ),
+                h.button(type="submit", class_="m-btn m-btn-cyan m-btn-block")["Guardar receptor"],
+            ],
         ],
         h.section(class_="m-card")[
             h.span(class_="m-card-title")["Servidor y carpetas"],

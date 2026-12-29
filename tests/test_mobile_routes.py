@@ -136,3 +136,47 @@ def test_mobile_raw_invariant_playlists_ads_and_settings(tmp_path: Path) -> None
         assert conn.status_code == 200
         assert "Conectado" in conn.text
         assert client.post("/m/converter/scan").status_code == 200
+
+
+def test_desktop_and_mobile_custom_receiver_app_id_settings(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        desktop_html = client.get("/settings")
+        assert desktop_html.status_code == 200
+        assert "/receiver" in desktop_html.text
+        assert 'name="chromecast_app_id"' in desktop_html.text
+
+        bad_desktop = client.post(
+            "/settings/network",
+            data={"server_advertise_host": "", "server_port": "8000", "chromecast_app_id": "BAD"},
+        )
+        assert bad_desktop.status_code == 422
+
+        ok_desktop = client.post(
+            "/settings/network",
+            data={
+                "server_advertise_host": "192.168.1.50",
+                "server_port": "8000",
+                "chromecast_app_id": "a1b2c3d4",
+            },
+            follow_redirects=False,
+        )
+        assert ok_desktop.status_code == 303
+        assert app.state.db.get_setting("chromecast_app_id") == "A1B2C3D4"
+        assert app.state.chromecast.get_app_id() == "A1B2C3D4"
+
+        mobile_html = client.get("/m/settings")
+        assert mobile_html.status_code == 200
+        assert "http://192.168.1.50:8000/receiver" in mobile_html.text
+
+        bad_mobile = client.post("/m/settings/receiver", data={"chromecast_app_id": "123"})
+        assert bad_mobile.status_code == 422
+
+        ok_mobile = client.post(
+            "/m/settings/receiver",
+            data={"chromecast_app_id": ""},
+            follow_redirects=False,
+        )
+        assert ok_mobile.status_code == 303
+        assert app.state.db.get_setting("chromecast_app_id") == ""
+        assert app.state.chromecast.uses_custom_receiver is False

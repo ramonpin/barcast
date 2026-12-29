@@ -10,6 +10,7 @@ from app.chromecast import (
     CastDeviceInfo,
     ConnectionState,
     build_mobile_url,
+    build_receiver_url,
     detect_local_ip,
 )
 from app.database import MediaFile, PlayerStateRow
@@ -377,6 +378,7 @@ def render_settings_page(
     osk_auto = settings.get("osk_auto_open", "1") == "1"
     detected_ip = detect_local_ip(settings.get("chromecast_ip") or None)
     mobile_url = build_mobile_url(settings)
+    receiver_url = build_receiver_url(settings)
 
     return [
         h.div(class_="page-header")[
@@ -422,6 +424,25 @@ def render_settings_page(
                         "Puerto del servidor",
                         settings.get("server_port", "8000"),
                     ),
+                    h.div(class_="form-field")[
+                        h.label(for_="chromecast_app_id", class_="form-label")[
+                            "Application ID receptor personalizado (vacío = CC1AD845)"
+                        ],
+                        h.input(
+                            id="chromecast_app_id",
+                            name="chromecast_app_id",
+                            type="text",
+                            class_="text-input",
+                            placeholder="Ej. A1B2C3D4",
+                            value=settings.get("chromecast_app_id", ""),
+                            aria_label="Application ID del receptor personalizado",
+                            data_osk="text",
+                        ),
+                    ],
+                    h.div(class_="kv-row")[
+                        h.span(class_="kv-key")["URL del receptor Cast"],
+                        h.span(class_="kv-val")[receiver_url],
+                    ],
                     h.div(class_="kv-row")[
                         h.span(class_="kv-key")["URL móvil (QR)"],
                         h.span(class_="kv-val")[mobile_url],

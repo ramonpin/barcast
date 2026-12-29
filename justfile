@@ -22,7 +22,7 @@ fmt:
 
 # Formateo de documentación Markdown con deno
 fmt-md:
-    deno fmt design/ plan-implementación.md deploy/README.md
+    deno fmt design/ plan-implementación.md deploy/README.md deploy/CHROMECAST_RECEIVER.md
 
 # Ejecución de pruebas con pytest
 test:

@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # Red y Chromecast
     "chromecast_name": "",
     "chromecast_ip": "",
+    "chromecast_app_id": "",
     "server_advertise_host": "",
     "server_port": "8000",
     # Carpetas de Vídeos

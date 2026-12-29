@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BarCast Receiver</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000000;
+      }
+
+      #barcast-video {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        object-fit: contain;
+        background: #000000;
+        opacity: 0;
+        border: 0;
+        outline: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <video
+      id="barcast-video"
+      autoplay
+      playsinline
+      crossorigin="anonymous"
+    ></video>
+    <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+    <script>
+      (() => {
+        const CONTROL_NS = "urn:x-cast:com.barcast.control";
+        const videoEl = document.getElementById("barcast-video");
+        const context = cast.framework.CastReceiverContext.getInstance();
+        const playerManager = context.getPlayerManager();
+
+        let volumeLevel = 0.75;
+        let volumeMuted = false;
+
+        function clampVolume(raw) {
+          return Math.max(0, Math.min(1, Number(raw)));
+        }
+
+        function applyVolume() {
+          videoEl.muted = Boolean(volumeMuted);
+          videoEl.volume = volumeMuted ? 0 : clampVolume(volumeLevel);
+        }
+
+        function applyCustomVolumeFromMedia(media) {
+          const customData = media && media.customData;
+          if (!customData || typeof customData !== "object") {
+            applyVolume();
+            return;
+          }
+          if (typeof customData.initial_volume === "number") {
+            volumeLevel = clampVolume(customData.initial_volume);
+          }
+          if (typeof customData.initial_muted === "boolean") {
+            volumeMuted = customData.initial_muted;
+          }
+          applyVolume();
+        }
+
+        function showVideo() {
+          applyVolume();
+          videoEl.style.opacity = "1";
+        }
+
+        function hideVideo() {
+          videoEl.style.opacity = "0";
+        }
+
+        playerManager.setMediaElement(videoEl);
+        applyVolume();
+
+        videoEl.addEventListener("playing", showVideo);
+
+        playerManager.setMessageInterceptor(
+          cast.framework.messages.MessageType.LOAD,
+          (loadRequestData) => {
+            if (loadRequestData && loadRequestData.media) {
+              applyCustomVolumeFromMedia(loadRequestData.media);
+            }
+            return loadRequestData;
+          },
+        );
+
+        playerManager.addEventListener(
+          cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+          () => {
+            applyCustomVolumeFromMedia(playerManager.getMediaInformation());
+          },
+        );
+
+        playerManager.addEventListener(
+          cast.framework.events.EventType.PLAYING,
+          showVideo,
+        );
+
+        playerManager.addEventListener(
+          cast.framework.events.EventType.REQUEST_STOP,
+          hideVideo,
+        );
+
+        playerManager.addEventListener(
+          cast.framework.events.EventType.MEDIA_FINISHED,
+          () => {
+            const queueManager = playerManager.getQueueManager();
+            const items = queueManager ? queueManager.getItems() : [];
+            const currentId = queueManager
+              ? queueManager.getCurrentItemId()
+              : null;
+            const currentIdx = items.findIndex((it) => it.itemId === currentId);
+            const hasNext = currentIdx >= 0 && currentIdx + 1 < items.length;
+            if (!hasNext) {
+              hideVideo();
+            }
+          },
+        );
+
+        context.addCustomMessageListener(CONTROL_NS, (event) => {
+          const data = event && event.data;
+          if (!data || typeof data !== "object") {
+            return;
+          }
+          if (data.type !== "SET_VOLUME") {
+            return;
+          }
+          if (typeof data.level === "number") {
+            volumeLevel = clampVolume(data.level);
+          }
+          if (typeof data.muted === "boolean") {
+            volumeMuted = data.muted;
+          }
+          applyVolume();
+          if (event.senderId) {
+            context.sendCustomMessage(CONTROL_NS, event.senderId, {
+              type: "VOLUME_STATUS",
+              level: volumeLevel,
+              muted: volumeMuted,
+            });
+          }
+        });
+
+        const options = new cast.framework.CastReceiverOptions();
+        options.customNamespaces = {
+          [CONTROL_NS]: cast.framework.system.MessageType.JSON,
+        };
+        options.supportedCommands =
+          cast.framework.messages.Command.ALL_BASIC_MEDIA |
+          cast.framework.messages.Command.QUEUE_NEXT |
+          cast.framework.messages.Command.QUEUE_PREV;
+        options.maxInactivity = 3600;
+
+        context.start(options);
+      })();
+    </script>
+  </body>
+</html>

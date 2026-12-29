@@ -5,12 +5,15 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from pychromecast.controllers.media import MediaStatus
 from pychromecast.controllers.receiver import CastStatus
 from pychromecast.error import RequestFailed
 
 from app import chromecast
 from app.chromecast import (
+    BARCAST_CONTROL_NAMESPACE,
+    DEFAULT_CAST_APP_ID,
     DEFAULT_PRELOAD_TIME_SEC,
     CastQueueItem,
     ConnectionState,
@@ -20,8 +23,10 @@ from app.chromecast import (
     _build_queue_item_payload,
     _QueueStateObserver,
     build_mobile_url,
+    build_receiver_url,
     detect_local_ip,
     extract_slot_id,
+    normalize_cast_app_id,
     resolve_advertise_host,
 )
 
@@ -395,3 +400,97 @@ def test_observer_handles_intermediate_idle_with_loading_item_atomically() -> No
     assert after.loading_item_id is None
     assert after.active_slot_id == 2
     assert len(events) == 3
+
+
+def test_normalize_cast_app_id_and_receiver_url(monkeypatch) -> None:
+    assert normalize_cast_app_id("") == ""
+    assert normalize_cast_app_id("   ") == ""
+    assert normalize_cast_app_id(None) == ""
+    assert normalize_cast_app_id("a1b2c3d4") == "A1B2C3D4"
+    with pytest.raises(ValueError):
+        normalize_cast_app_id("invalid")
+    with pytest.raises(ValueError):
+        normalize_cast_app_id("1234567")
+
+    monkeypatch.setattr(chromecast, "_udp_probe_ip", lambda host, port: "192.168.1.44")
+    url = build_receiver_url({"chromecast_ip": "127.0.0.1", "server_port": "8090"})
+    assert url == "http://192.168.1.44:8090/receiver"
+
+
+async def test_custom_receiver_uses_software_volume_and_switches_back() -> None:
+    ctrl = PyChromecastController()
+    sent_messages: list[tuple[str, dict[str, Any]]] = []
+    hw_calls: list[tuple[str, Any]] = []
+
+    media_controller = SimpleNamespace(
+        supporting_app_id=DEFAULT_CAST_APP_ID,
+        app_must_match=False,
+    )
+    receiver_controller = SimpleNamespace(
+        set_volume=lambda lvl: hw_calls.append(("set_volume", lvl)) or lvl,
+        set_volume_muted=lambda flag: hw_calls.append(("set_volume_muted", flag)),
+    )
+    ctrl._cast = cast(
+        Any,
+        SimpleNamespace(
+            media_controller=media_controller,
+            socket_client=SimpleNamespace(receiver_controller=receiver_controller),
+        ),
+    )
+    ctrl._control_controller.registered(
+        cast(
+            Any,
+            SimpleNamespace(
+                app_namespaces=[BARCAST_CONTROL_NAMESPACE],
+                send_app_message=lambda ns, data, **kwargs: sent_messages.append((ns, data)),
+                send_platform_message=lambda ns, data, **kwargs: None,
+            ),
+        )
+    )
+
+    ctrl.set_app_id("deadbeef")
+    assert ctrl.uses_custom_receiver is True
+    assert ctrl.get_app_id() == "DEADBEEF"
+    assert media_controller.supporting_app_id == "DEADBEEF"
+    assert media_controller.app_must_match is True
+
+    assert await ctrl.set_volume(0.42) == 0.42
+    assert await ctrl.set_volume_muted(True) is True
+    assert hw_calls == []
+    assert sent_messages[0] == (
+        BARCAST_CONTROL_NAMESPACE,
+        {"type": "SET_VOLUME", "level": 0.42, "muted": False},
+    )
+    assert sent_messages[1] == (
+        BARCAST_CONTROL_NAMESPACE,
+        {"type": "SET_VOLUME", "level": 0.42, "muted": True},
+    )
+
+    # El volumen físico del Chromecast no pisa el volumen software del receptor.
+    ctrl.handle_cast_status(
+        CastStatus(
+            is_active_input=True,
+            is_stand_by=False,
+            volume_level=0.99,
+            volume_muted=False,
+            app_id="DEADBEEF",
+            display_name="BarCast",
+            namespaces=[],
+            session_id="s1",
+            transport_id="t1",
+            status_text="",
+            icon_url=None,
+            volume_control_type="attenuation",
+        )
+    )
+    assert ctrl.get_media_status().volume_level == 0.42
+    assert ctrl.get_media_status().volume_muted is True
+
+    # Al vaciar el app_id vuelve al Default Media Receiver y volumen hardware.
+    ctrl.set_app_id("")
+    assert ctrl.uses_custom_receiver is False
+    assert ctrl.get_app_id() == DEFAULT_CAST_APP_ID
+    assert media_controller.supporting_app_id == DEFAULT_CAST_APP_ID
+    assert media_controller.app_must_match is False
+    assert await ctrl.set_volume(0.6) == 0.6
+    assert hw_calls == [("set_volume", 0.6)]

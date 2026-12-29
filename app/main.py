@@ -36,6 +36,12 @@ from app.scanner import ensure_media_directories, scan_all
 
 STATIC_DIR = Path(__file__).parent / "static"
 STREAM_CHUNK_SIZE = 65536
+STREAM_CORS_HEADERS: dict[str, str] = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "Range, Content-Type",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+}
 
 
 def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -116,6 +122,7 @@ def _build_stream_response(request: Request, file_path: Path) -> Response:
 
     if range_header is None:
         headers = {
+            **STREAM_CORS_HEADERS,
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
         }
@@ -133,6 +140,7 @@ def _build_stream_response(request: Request, file_path: Path) -> Response:
         return Response(
             status_code=416,
             headers={
+                **STREAM_CORS_HEADERS,
                 "Accept-Ranges": "bytes",
                 "Content-Range": f"bytes */{file_size}",
             },
@@ -141,6 +149,7 @@ def _build_stream_response(request: Request, file_path: Path) -> Response:
     start, end = byte_range
     length = end - start + 1
     headers = {
+        **STREAM_CORS_HEADERS,
         "Accept-Ranges": "bytes",
         "Content-Range": f"bytes {start}-{end}/{file_size}",
         "Content-Length": str(length),
@@ -185,8 +194,18 @@ def _register_cast_listeners(application: FastAPI) -> None:
 
 
 def _register_media_routes(application: FastAPI) -> None:
-    @application.api_route("/stream/{media_id}", methods=["GET", "HEAD"])
+    @application.get("/receiver")
+    def serve_custom_receiver() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "receiver.html",
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @application.api_route("/stream/{media_id}", methods=["GET", "HEAD", "OPTIONS"])
     def stream_media(request: Request, media_id: int) -> Response:
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=STREAM_CORS_HEADERS)
         db: Database = request.app.state.db
         file_path = _resolve_cast_media_path(db, media_id)
         return _build_stream_response(request, file_path)
@@ -229,6 +248,12 @@ def create_app(
             if chromecast_backend is not None
             else create_chromecast_backend(use_mock=use_mock_cast)
         )
+        try:
+            cast.set_app_id(db.get_setting("chromecast_app_id"))
+        except ValueError:
+            cast.set_app_id("")
+        if cast.uses_custom_receiver:
+            await cast.set_volume(db.get_player_state().base_volume)
         application.state.chromecast = cast
         player = PlayerEngine(
             db=db,

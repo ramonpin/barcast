@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import socket
 import time
 from collections.abc import Callable, Mapping
@@ -14,6 +15,7 @@ from typing import Any, Protocol
 from urllib.parse import parse_qs, urlparse
 
 import pychromecast
+from pychromecast.config import APP_MEDIA_RECEIVER
 from pychromecast.controllers import BaseController
 from pychromecast.controllers.media import MediaStatus, MediaStatusListener
 from pychromecast.controllers.receiver import CastStatus, CastStatusListener
@@ -25,6 +27,22 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PRELOAD_TIME_SEC = 15.0
 MEDIA_NAMESPACE = "urn:x-cast:com.google.cast.media"
+BARCAST_CONTROL_NAMESPACE = "urn:x-cast:com.barcast.control"
+DEFAULT_CAST_APP_ID = APP_MEDIA_RECEIVER
+_APP_ID_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
+
+
+def normalize_cast_app_id(raw: str | None) -> str:
+    """Valida y normaliza el Application ID de Chromecast (vacío o 8 hex en mayúsculas)."""
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if not _APP_ID_RE.match(clean):
+        raise ValueError(
+            "El Application ID de Chromecast debe tener 8 caracteres hexadecimales "
+            "(o dejarse vacío)."
+        )
+    return clean.upper()
 
 
 @dataclass(slots=True, frozen=True)
@@ -112,6 +130,10 @@ class ChromecastBackend(Protocol):
 
     is_mock: bool
 
+    @property
+    def uses_custom_receiver(self) -> bool: ...
+    def set_app_id(self, app_id: str | None) -> None: ...
+    def get_app_id(self) -> str: ...
     async def discover(self, timeout: float = 5.0) -> list[CastDeviceInfo]: ...
     async def connect(
         self,
@@ -244,6 +266,16 @@ def build_mobile_url(
     return f"http://{host}:{port}/m"
 
 
+def build_receiver_url(
+    settings: Mapping[str, str],
+    target_ip: str | None = None,
+) -> str:
+    """Construye la URL HTTP del receptor personalizado para Google Cast Console."""
+    host = resolve_advertise_host(settings, target_ip=target_ip, allow_loopback=False)
+    port = _resolve_port(settings)
+    return f"http://{host}:{port}/receiver"
+
+
 def _clamp_volume(level: float) -> float:
     return max(0.0, min(1.0, float(level)))
 
@@ -286,8 +318,20 @@ class MockChromecastController:
         self._queue_index: int = -1
         self._started_at: float | None = None
         self._base_position: float = 0.0
+        self._custom_app_id: str = ""
+        self.custom_volume_messages: list[dict[str, Any]] = []
         self._media_listeners: list[MediaStatusCallback] = []
         self._conn_listeners: list[ConnectionStatusCallback] = []
+
+    @property
+    def uses_custom_receiver(self) -> bool:
+        return bool(self._custom_app_id)
+
+    def set_app_id(self, app_id: str | None) -> None:
+        self._custom_app_id = normalize_cast_app_id(app_id)
+
+    def get_app_id(self) -> str:
+        return self._custom_app_id or DEFAULT_CAST_APP_ID
 
     def add_media_listener(self, cb: MediaStatusCallback) -> None:
         self._media_listeners.append(cb)
@@ -509,15 +553,27 @@ class MockChromecastController:
         self._status = replace(self._status, current_time=clamped)
         self._emit_media()
 
+    def _record_custom_volume(self) -> None:
+        if self.uses_custom_receiver:
+            self.custom_volume_messages.append(
+                {
+                    "type": "SET_VOLUME",
+                    "level": self._status.volume_level,
+                    "muted": self._status.volume_muted,
+                }
+            )
+
     async def set_volume(self, level: float) -> float:
         clamped = round(_clamp_volume(level), 2)
         self._status = replace(self._status, volume_level=clamped)
+        self._record_custom_volume()
         self._emit_media()
         return clamped
 
     async def set_volume_muted(self, muted: bool) -> bool:
         flag = bool(muted)
         self._status = replace(self._status, volume_muted=flag)
+        self._record_custom_volume()
         self._emit_media()
         return flag
 
@@ -567,14 +623,24 @@ def _has_active_media_session(cast: pychromecast.Chromecast) -> bool:
     return bool(mc.is_active and mc.status.media_session_id is not None)
 
 
-def _build_queue_item_payload(item: CastQueueItem) -> dict[str, Any]:
+def _build_queue_item_payload(
+    item: CastQueueItem,
+    *,
+    initial_volume: float | None = None,
+    initial_muted: bool | None = None,
+) -> dict[str, Any]:
     """Construye un `QueueItem` sin `metadata`/`title`/`thumb` para evitar el cartel en TV."""
+    media_custom_data: dict[str, Any] = {"barcast_slot": item.slot_id}
+    if initial_volume is not None:
+        media_custom_data["initial_volume"] = _clamp_volume(initial_volume)
+    if initial_muted is not None:
+        media_custom_data["initial_muted"] = bool(initial_muted)
     return {
         "media": {
             "contentId": item.url,
             "contentType": item.content_type,
             "streamType": "BUFFERED",
-            "customData": {"barcast_slot": item.slot_id},
+            "customData": media_custom_data,
         },
         "autoplay": True,
         "startTime": 0,
@@ -734,6 +800,34 @@ class _ConnectionListenerBridge(ConnectionStatusListener):
         self._owner.handle_connection_status(status.status)
 
 
+class _BarcastControlController(BaseController):
+    """Canal JSON personalizado para volumen/silencio por software sin HUD en TV."""
+
+    def __init__(self, owner: PyChromecastController) -> None:
+        super().__init__(
+            BARCAST_CONTROL_NAMESPACE,
+            supporting_app_id=None,
+            app_must_match=False,
+        )
+        self._owner = owner
+
+    def receive_message(self, _message: Any, _data: dict[str, Any]) -> bool:
+        if _data.get("type") != "VOLUME_STATUS":
+            return False
+        self._owner.handle_custom_volume_status(_data)
+        return True
+
+    def send_volume(self, level: float, muted: bool) -> None:
+        if not self.is_active:
+            return
+        payload = {
+            "type": "SET_VOLUME",
+            "level": _clamp_volume(level),
+            "muted": bool(muted),
+        }
+        self.send_message_nocheck(payload, inc_session_id=False)
+
+
 class PyChromecastController:
     """Wrapper serializado de `pychromecast` para no bloquear el event loop."""
 
@@ -746,6 +840,8 @@ class PyChromecastController:
         self._devices: list[CastDeviceInfo] = []
         self._connection = ConnectionState()
         self._status = MediaPlaybackStatus()
+        self._custom_app_id: str = ""
+        self._control_controller = _BarcastControlController(self)
         self._current_item_id: int | None = None
         self._loading_item_id: int | None = None
         self._slot_to_cast_item_id: dict[int, int] = {}
@@ -753,6 +849,32 @@ class PyChromecastController:
         self._media_listeners: list[MediaStatusCallback] = []
         self._conn_listeners: list[ConnectionStatusCallback] = []
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def uses_custom_receiver(self) -> bool:
+        return bool(self._custom_app_id)
+
+    def get_app_id(self) -> str:
+        return self._custom_app_id or DEFAULT_CAST_APP_ID
+
+    def _apply_app_id_to_cast(self) -> None:
+        cast = self._cast
+        if cast is None:
+            return
+        if self._custom_app_id:
+            cast.media_controller.supporting_app_id = self._custom_app_id
+            cast.media_controller.app_must_match = True
+            self._control_controller.supporting_app_id = self._custom_app_id
+            self._control_controller.app_must_match = True
+        else:
+            cast.media_controller.supporting_app_id = DEFAULT_CAST_APP_ID
+            cast.media_controller.app_must_match = False
+            self._control_controller.supporting_app_id = None
+            self._control_controller.app_must_match = False
+
+    def set_app_id(self, app_id: str | None) -> None:
+        self._custom_app_id = normalize_cast_app_id(app_id)
+        self._apply_app_id_to_cast()
 
     def add_media_listener(self, cb: MediaStatusCallback) -> None:
         self._media_listeners.append(cb)
@@ -782,13 +904,24 @@ class PyChromecastController:
         self._dispatch(_notify)
 
     def handle_cast_status(self, status: CastStatus) -> None:
-        if status.volume_level is None:
+        if self.uses_custom_receiver or status.volume_level is None:
             return
         self._status = replace(
             self._status,
             volume_level=_clamp_volume(status.volume_level),
             volume_muted=bool(status.volume_muted),
         )
+        self._notify_media_listeners()
+
+    def handle_custom_volume_status(self, data: Mapping[str, Any]) -> None:
+        """Sincroniza el volumen software confirmado por el receptor personalizado."""
+        level = data.get("level")
+        muted = data.get("muted")
+        new_level = (
+            _clamp_volume(level) if isinstance(level, (int, float)) else self._status.volume_level
+        )
+        new_muted = bool(muted) if isinstance(muted, bool) else self._status.volume_muted
+        self._status = replace(self._status, volume_level=new_level, volume_muted=new_muted)
         self._notify_media_listeners()
 
     def _clear_queue_maps(self) -> None:
@@ -943,13 +1076,19 @@ class PyChromecastController:
             self._cast = cast
             self._browser = browser
             cast.register_handler(_QueueStateObserver(self))
+            cast.register_handler(self._control_controller)
+            self._apply_app_id_to_cast()
             cast.media_controller.register_status_listener(_MediaListenerBridge(self))
             cast.socket_client.register_connection_listener(_ConnectionListenerBridge(self))
             cast.socket_client.receiver_controller.register_status_listener(
                 _CastStatusListenerBridge(self)
             )
             cast_status = cast.socket_client.receiver_controller.status
-            if cast_status is not None and cast_status.volume_level is not None:
+            if (
+                not self.uses_custom_receiver
+                and cast_status is not None
+                and cast_status.volume_level is not None
+            ):
                 self._status = replace(
                     self._status,
                     volume_level=_clamp_volume(cast_status.volume_level),
@@ -986,6 +1125,17 @@ class PyChromecastController:
         if isinstance(statuses, list) and statuses and isinstance(statuses[0], Mapping):
             self.handle_raw_media_status(statuses[0], notify=False)
 
+    def _sync_custom_volume_sync(self) -> None:
+        if not self.uses_custom_receiver or not self._control_controller.is_active:
+            return
+        try:
+            self._control_controller.send_volume(
+                self._status.volume_level,
+                self._status.volume_muted,
+            )
+        except PyChromecastError as exc:
+            logger.warning("Ignorando error al sincronizar volumen en receptor: %s", exc)
+
     async def play_media(
         self,
         url: str,
@@ -1007,8 +1157,18 @@ class PyChromecastController:
                     stream_type="BUFFERED",
                 )
                 cast.media_controller.block_until_active(timeout=10.0)
+                self._sync_custom_volume_sync()
 
             await asyncio.to_thread(_do_play)
+
+    def _build_payload_for_mode(self, item: CastQueueItem) -> dict[str, Any]:
+        if self.uses_custom_receiver:
+            return _build_queue_item_payload(
+                item,
+                initial_volume=self._status.volume_level,
+                initial_muted=self._status.volume_muted,
+            )
+        return _build_queue_item_payload(item)
 
     def _send_queue_load_sync(
         self,
@@ -1017,7 +1177,7 @@ class PyChromecastController:
     ) -> None:
         payload = {
             "type": "QUEUE_LOAD",
-            "items": [_build_queue_item_payload(item) for item in items],
+            "items": [self._build_payload_for_mode(item) for item in items],
             "startIndex": 0,
             "repeatMode": "REPEAT_OFF",
             "currentTime": 0,
@@ -1034,6 +1194,7 @@ class PyChromecastController:
             raise PyChromecastError(f"QUEUE_LOAD rechazado: {resp.get('type')}")
         self._consume_response_status(resp)
         cast.media_controller.block_until_active(timeout=10.0)
+        self._sync_custom_volume_sync()
 
     async def load_queue(self, items: list[CastQueueItem]) -> None:
         if not items:
@@ -1068,7 +1229,7 @@ class PyChromecastController:
                 payload = {
                     "type": "QUEUE_INSERT",
                     "mediaSessionId": cast.media_controller.status.media_session_id,
-                    "items": [_build_queue_item_payload(item)],
+                    "items": [self._build_payload_for_mode(item)],
                 }
                 handler = WaitResponse(10.0, "queue insert")
                 cast.media_controller.send_message(
@@ -1187,6 +1348,12 @@ class PyChromecastController:
     async def set_volume(self, level: float) -> float:
         clamped = round(_clamp_volume(level), 2)
         async with self._lock:
+            if self.uses_custom_receiver:
+                self._status = replace(self._status, volume_level=clamped)
+                if self._cast is not None:
+                    await asyncio.to_thread(self._sync_custom_volume_sync)
+                self._notify_media_listeners()
+                return self._status.volume_level
             cast = self._cast
             if cast is None:
                 return self._status.volume_level
@@ -1205,6 +1372,12 @@ class PyChromecastController:
     async def set_volume_muted(self, muted: bool) -> bool:
         flag = bool(muted)
         async with self._lock:
+            if self.uses_custom_receiver:
+                self._status = replace(self._status, volume_muted=flag)
+                if self._cast is not None:
+                    await asyncio.to_thread(self._sync_custom_volume_sync)
+                self._notify_media_listeners()
+                return flag
             cast = self._cast
             if cast is None:
                 return self._status.volume_muted

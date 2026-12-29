@@ -14,7 +14,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.broadcast import broadcast_ads_state, broadcast_converter_state
-from app.chromecast import ChromecastBackend, build_mobile_url
+from app.chromecast import ChromecastBackend, build_mobile_url, normalize_cast_app_id
 from app.converter import ConverterService, save_upload_streaming
 from app.database import Database, MediaFile
 from app.events import EventBus
@@ -901,14 +901,21 @@ def save_network_settings(
     request: Request,
     server_advertise_host: str = Form(""),
     server_port: str = Form("8000"),
+    chromecast_app_id: str = Form(""),
 ) -> RedirectResponse:
     port_num = _validate_port(server_port)
+    try:
+        clean_app_id = normalize_cast_app_id(chromecast_app_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     _get_db(request).set_settings(
         {
             "server_advertise_host": server_advertise_host.strip(),
             "server_port": str(port_num),
+            "chromecast_app_id": clean_app_id,
         }
     )
+    _get_cast(request).set_app_id(clean_app_id)
     return RedirectResponse(url="/settings?saved=1", status_code=303)
 
 

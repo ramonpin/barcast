@@ -158,3 +158,36 @@ def test_thumbs_and_qr_svg(tmp_path: Path) -> None:
         assert qr_lan.status_code == 200
         assert "http://127.0.0.1:" not in qr_lan.text
         assert "http://localhost:" not in qr_lan.text
+
+
+def test_custom_receiver_html_and_stream_cors(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        rx = client.get("/receiver")
+        assert rx.status_code == 200
+        assert "text/html" in rx.headers["content-type"]
+        assert rx.headers["cache-control"] == "no-store"
+        assert 'id="barcast-video"' in rx.text
+        assert "setMediaElement" in rx.text
+        assert "urn:x-cast:com.barcast.control" in rx.text
+        assert "cast-media-player" not in rx.text
+
+        dirs = _setup_media_dirs(app, tmp_path)
+        video_path = dirs["videos_cast"] / "cors.mp4"
+        video_path.write_bytes(b"0123456789")
+        media = _insert_media(app, title="CORS", filepath=video_path, stage="cast")
+
+        preflight = client.options(f"/stream/{media.id}")
+        assert preflight.status_code == 204
+        assert preflight.headers["access-control-allow-origin"] == "*"
+        assert "Range" in preflight.headers["access-control-allow-headers"]
+
+        head = client.head(f"/stream/{media.id}")
+        assert head.status_code == 200
+        assert head.headers["access-control-allow-origin"] == "*"
+        assert "Content-Range" in head.headers["access-control-expose-headers"]
+
+        full = client.get(f"/stream/{media.id}")
+        assert full.status_code == 200
+        assert full.headers["access-control-allow-origin"] == "*"
+        assert "Accept-Ranges" in full.headers["access-control-expose-headers"]

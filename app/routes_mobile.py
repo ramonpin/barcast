@@ -19,7 +19,7 @@ from app.broadcast import (
     broadcast_converter_state,
     broadcast_player_state,
 )
-from app.chromecast import ChromecastBackend
+from app.chromecast import ChromecastBackend, normalize_cast_app_id
 from app.converter import ConverterService, save_upload_streaming
 from app.database import Database
 from app.events import EventBus
@@ -713,6 +713,20 @@ def mobile_settings(request: Request) -> HTMLResponse:
             is_mock=cast.is_mock,
         ),
     )
+
+
+@router.post("/settings/receiver")
+def mobile_save_receiver_settings(
+    request: Request,
+    chromecast_app_id: str = Form(""),
+) -> RedirectResponse:
+    try:
+        clean_app_id = normalize_cast_app_id(chromecast_app_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _get_db(request).set_setting("chromecast_app_id", clean_app_id)
+    _get_cast(request).set_app_id(clean_app_id)
+    return RedirectResponse(url="/m/settings", status_code=303)
 
 
 @router.post("/settings/chromecast/discover")
