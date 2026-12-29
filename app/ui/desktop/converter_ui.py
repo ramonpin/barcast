@@ -1,10 +1,13 @@
-"""Panel inferior del conversor FFmpeg (vista previa de bandeja `raw/` en Fase 1)."""
+"""Panel del conversor FFmpeg (`raw/` → `cast/`): progreso SSE y cancelación."""
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import htpy as h
 
-from app.database import MediaFile
+from app.database import ConversionJob, MediaFile
 
 
 def _raw_action_label(status: str) -> str:
@@ -17,52 +20,179 @@ def _raw_action_label(status: str) -> str:
     }.get(status, status)
 
 
-def render_converter_panel(raw_items: list[MediaFile]) -> h.Element:
-    """Renderiza el resumen de la bandeja `raw/` pendiente de procesado."""
-    return h.section(class_="card", id="converter-preview-panel")[
-        h.h2(class_="card-title")["Conversor FFmpeg (raw/ → cast/)"],
-        h.div(class_="info-banner")[
-            "La cola asíncrona de conversión FFmpeg, progreso en vivo y subida streaming "
-            "se activarán en la Fase 5. Aquí se muestra la clasificación detectada por el escáner."
+def _job_status_badge(status: str) -> h.Element:
+    cls_map = {
+        "queued": "badge badge-stage",
+        "running": "badge badge-remux",
+        "done": "badge badge-ready",
+        "failed": "badge badge-error",
+        "cancelled": "badge badge-error",
+    }
+    lbl_map = {
+        "queued": "En espera",
+        "running": "Procesando",
+        "done": "Completado",
+        "failed": "Error",
+        "cancelled": "Cancelado",
+    }
+    return h.span(class_=cls_map.get(status, "badge badge-stage"))[lbl_map.get(status, status)]
+
+
+def build_converter_signals(active_job: ConversionJob | None) -> dict[str, Any]:
+    """Señales ligeras del trabajo de conversión activo para `patch_signals`."""
+    if active_job is None:
+        return {
+            "convActive": False,
+            "convProgress": 0,
+            "convSpeed": "—",
+            "convEta": "—",
+            "convTitle": "",
+        }
+    eta_text = f"{active_job.eta_sec}s" if active_job.eta_sec is not None else "Calculando..."
+    return {
+        "convActive": True,
+        "convProgress": active_job.progress,
+        "convSpeed": active_job.speed or "—",
+        "convEta": eta_text,
+        "convTitle": Path(active_job.source_path).name,
+    }
+
+
+def _render_active_job_card(active_job: ConversionJob | None) -> h.Node:
+    if active_job is None:
+        return None
+    name = Path(active_job.source_path).name
+    return h.div(class_="card", style="border-color: var(--accent-emerald);")[
+        h.div(class_="card-header-row")[
+            h.div[
+                h.span(class_="badge badge-ready")["ACTIVO · " + active_job.action.upper()],
+                " ",
+                h.strong[name],
+            ],
+            h.button(
+                type="button",
+                class_="btn btn-amber",
+                **{"data-on:click": f"@post('/converter/jobs/{active_job.id}/cancel')"},
+            )["Cancelar"],
         ],
-        (
-            h.div(class_="empty-state")["No hay archivos pendientes en las bandejas raw/."]
-            if not raw_items
-            else h.div(class_="media-table")[
-                *[
-                    h.div(class_="media-row")[
-                        h.div(class_="media-main")[
-                            h.span(class_="media-title")[item.title],
-                            h.div(class_="media-meta")[
-                                h.span(class_="badge badge-raw")[
-                                    "ANUNCIO · EN BRUTO"
-                                    if item.media_type == "ad"
-                                    else "VÍDEO · EN BRUTO"
-                                ],
-                                h.span[item.video_codec or "—"],
-                                h.span[item.audio_codec or "sin audio"],
-                            ],
-                        ],
-                        h.span(class_="media-duration")[
-                            f"{int(item.duration_sec // 60):02d}:{int(item.duration_sec % 60):02d}"
-                            if item.duration_sec is not None
-                            else "—"
-                        ],
-                        h.span(class_="media-codecs")[
-                            f"{item.width}x{item.height}"
-                            if item.width and item.height
-                            else "Res. desc."
-                        ],
-                        h.div(class_="media-status-col")[
-                            h.span(
-                                class_="badge badge-error"
-                                if item.format_status == "error"
-                                else "badge badge-convert"
-                            )[_raw_action_label(item.format_status)]
-                        ],
-                    ]
-                    for item in raw_items
-                ]
+        h.div(class_="progress-row")[
+            h.div(class_="progress-track")[
+                h.div(
+                    class_="progress-fill",
+                    **{"data-attr:style": "'width: ' + $convProgress + '%'"},
+                )
+            ],
+            h.span(class_="progress-times", **{"data-text": "$convProgress + '%'"})[
+                f"{active_job.progress}%"
+            ],
+        ],
+        h.div(class_="media-meta")[
+            h.span["Velocidad: ", h.strong(**{"data-text": "$convSpeed"})[active_job.speed or "—"]],
+            h.span[
+                "ETA: ",
+                h.strong(**{"data-text": "$convEta"})[
+                    f"{active_job.eta_sec}s" if active_job.eta_sec is not None else "—"
+                ],
+            ],
+        ],
+    ]
+
+
+def _render_raw_row(item: MediaFile) -> h.Element:
+    dur = (
+        f"{int(item.duration_sec // 60):02d}:{int(item.duration_sec % 60):02d}"
+        if item.duration_sec is not None
+        else "—"
+    )
+    res = f"{item.width}x{item.height}" if item.width and item.height else "Res. desc."
+    badge_cls = "badge badge-error" if item.format_status == "error" else "badge badge-convert"
+    type_lbl = "ANUNCIO · EN BRUTO" if item.media_type == "ad" else "VÍDEO · EN BRUTO"
+    process_btn: h.Node = (
+        h.button(
+            type="button",
+            class_="btn btn-amber",
+            **{"data-on:click": f"@post('/converter/process/{item.id}')"},
+        )["Procesar"]
+        if item.format_status not in {"error", "converting"}
+        else None
+    )
+    # Invariante: ningún archivo raw/ muestra + Cola ni Reproducir
+    return h.div(class_="media-row", data_media_id=str(item.id))[
+        h.div(class_="media-main")[
+            h.span(class_="media-title")[item.title],
+            h.div(class_="media-meta")[
+                h.span(class_="badge badge-raw")[type_lbl],
+                h.span[item.video_codec or "—"],
+                h.span[item.audio_codec or "sin audio"],
+            ],
+        ],
+        h.span(class_="media-duration")[dur],
+        h.span(class_="media-codecs")[res],
+        h.div(class_="media-status-col")[
+            h.span(class_=badge_cls)[_raw_action_label(item.format_status)],
+            process_btn,
+        ],
+    ]
+
+
+def _render_jobs_history(job_list: list[ConversionJob]) -> h.Node:
+    if not job_list:
+        return None
+    return h.div(class_="kv-list")[
+        h.h3(class_="card-title")["Cola e historial de trabajos"],
+        *[
+            h.div(class_="kv-row")[
+                h.div[
+                    h.div(class_="kv-key")[Path(job.source_path).name],
+                    h.div(class_="media-meta")[
+                        f"{job.action} · {job.progress}%",
+                        f" · {job.error_msg}" if job.error_msg else None,
+                    ],
+                ],
+                h.div(class_="header-actions")[
+                    _job_status_badge(job.status),
+                    (
+                        h.button(
+                            type="button",
+                            class_="btn",
+                            **{"data-on:click": f"@post('/converter/jobs/{job.id}/cancel')"},
+                        )["Cancelar"]
+                        if job.status in {"queued", "running"}
+                        else None
+                    ),
+                ],
             ]
-        ),
+            for job in job_list[:10]
+        ],
+    ]
+
+
+def render_converter_panel(
+    raw_items: list[MediaFile],
+    jobs: list[ConversionJob] | None = None,
+    active_job: ConversionJob | None = None,
+) -> h.Element:
+    """Contenedor `#converter-panel` parcheable vía SSE (sin inputs editables)."""
+    process_all_btn: h.Node = (
+        h.button(
+            type="button",
+            class_="btn btn-primary",
+            **{"data-on:click": "@post('/converter/process-all')"},
+        )["Procesar todos"]
+        if raw_items
+        else None
+    )
+    raw_body: h.Node = (
+        h.div(class_="empty-state")["No hay archivos pendientes en las bandejas raw/."]
+        if not raw_items
+        else h.div(class_="media-table")[*[_render_raw_row(item) for item in raw_items]]
+    )
+    return h.section(class_="card", id="converter-panel")[
+        h.div(class_="card-header-row")[
+            h.h2(class_="card-title")["Conversor FFmpeg (raw/ → cast/)"],
+            process_all_btn,
+        ],
+        _render_active_job_card(active_job),
+        raw_body,
+        _render_jobs_history(jobs or []),
     ]

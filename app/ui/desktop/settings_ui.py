@@ -473,6 +473,91 @@ def render_settings_page(
             ],
         ],
         h.section(class_="card")[
+            h.h3(class_="card-title")["Conversor FFmpeg y post-procesado"],
+            h.form(method="post", action="/settings/converter", class_="form-grid")[
+                h.div(class_="panel-grid")[
+                    h.div(class_="form-field")[
+                        h.label(for_="converter_max_height", class_="form-label")[
+                            "Resolución máxima de salida"
+                        ],
+                        h.select(
+                            id="converter_max_height",
+                            name="converter_max_height",
+                            class_="select-input",
+                        )[
+                            h.option(
+                                value="1080",
+                                selected=settings.get("converter_max_height", "1080") == "1080",
+                            )["1080p (Full HD)"],
+                            h.option(
+                                value="720",
+                                selected=settings.get("converter_max_height", "1080") == "720",
+                            )["720p (HD)"],
+                        ],
+                    ],
+                    _numeric_field(
+                        "converter_crf",
+                        "Calidad constante (CRF 18–28)",
+                        settings.get("converter_crf", "23"),
+                    ),
+                    h.div(class_="form-field")[
+                        h.label(for_="converter_audio_bitrate", class_="form-label")[
+                            "Bitrate de audio AAC estéreo"
+                        ],
+                        h.select(
+                            id="converter_audio_bitrate",
+                            name="converter_audio_bitrate",
+                            class_="select-input",
+                        )[
+                            *[
+                                h.option(
+                                    value=br,
+                                    selected=settings.get("converter_audio_bitrate", "192k") == br,
+                                )[br]
+                                for br in ("128k", "192k", "256k")
+                            ]
+                        ],
+                    ],
+                    _numeric_field(
+                        "converter_threads",
+                        "Hilos FFmpeg (0 = auto)",
+                        settings.get("converter_threads", "0"),
+                    ),
+                    h.div(class_="form-field")[
+                        h.label(for_="raw_post_action", class_="form-label")[
+                            "Acción sobre original en raw/ tras completar"
+                        ],
+                        h.select(
+                            id="raw_post_action",
+                            name="raw_post_action",
+                            class_="select-input",
+                        )[
+                            h.option(
+                                value="move_to_backup",
+                                selected=settings.get("raw_post_action", "move_to_backup")
+                                == "move_to_backup",
+                            )["Mover a backup/"],
+                            h.option(
+                                value="delete",
+                                selected=settings.get("raw_post_action", "move_to_backup")
+                                == "delete",
+                            )["Eliminar de raw/"],
+                        ],
+                    ],
+                ],
+                h.label(class_="checkbox-row")[
+                    h.input(
+                        type="checkbox",
+                        name="converter_auto_process",
+                        value="1",
+                        checked=settings.get("converter_auto_process", "0") == "1",
+                    ),
+                    "Procesar automáticamente al subir (por defecto)",
+                ],
+                h.div[h.button(type="submit", class_="btn btn-primary")["Guardar conversor"],],
+            ],
+        ],
+        h.section(class_="card")[
             h.h3(class_="card-title")["Carpetas configuradas"],
             h.form(method="post", action="/settings/folders", class_="form-grid")[
                 *[

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
+from urllib.parse import quote
 
 import htpy as h
 from datastar_py.fastapi import DatastarResponse, ReadSignals
 from datastar_py.fastapi import ServerSentEventGenerator as SSE
 from datastar_py.sse import DatastarEvent
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.broadcast import broadcast_ads_state
+from app.broadcast import broadcast_ads_state, broadcast_converter_state
 from app.chromecast import ChromecastBackend, build_mobile_url
+from app.converter import ConverterService, save_upload_streaming
 from app.database import Database, MediaFile
 from app.events import EventBus
 from app.player import PlayerEngine, describe_ad_status, parse_hhmm
 from app.scanner import ensure_media_directories, scan_all
+from app.ui.desktop.converter_ui import build_converter_signals, render_converter_panel
 from app.ui.desktop.layout import (
     UI_MODE_COOKIE,
     VALID_UI_MODES,
@@ -58,6 +62,27 @@ def _get_bus(request: Request) -> EventBus:
 
 def _get_player(request: Request) -> PlayerEngine:
     return request.app.state.player
+
+
+def _get_converter(request: Request) -> ConverterService:
+    return request.app.state.converter
+
+
+def _converter_panel_events(request: Request) -> list[DatastarEvent]:
+    db = _get_db(request)
+    settings = db.get_settings()
+    raw_items = db.list_media(stage="raw")
+    jobs = db.list_conversion_jobs()
+    active_job = db.get_active_conversion_job()
+    counts = db.get_media_counts()
+    return [
+        SSE.patch_signals(build_converter_signals(active_job)),
+        SSE.patch_elements(str(render_library_stats(counts, _media_root_for(settings)))),
+        SSE.patch_elements(str(render_media_list(db.list_media()))),
+        SSE.patch_elements(
+            str(render_converter_panel(raw_items, jobs=jobs, active_job=active_job))
+        ),
+    ]
 
 
 def _media_root_for(settings: dict[str, str]) -> str:
@@ -201,6 +226,10 @@ async def desktop_events(request: Request, view: str = "panel") -> DatastarRespo
             SSE.patch_signals(
                 build_player_signals(cast.get_media_status(), cast.get_connection_state())
             )
+        )
+    elif safe_view == "library":
+        initial_events.append(
+            SSE.patch_signals(build_converter_signals(_get_db(request).get_active_conversion_job()))
         )
     return DatastarResponse(bus.stream(sub, initial_events=initial_events))
 
@@ -368,14 +397,19 @@ async def activate_playlist(request: Request, playlist_id: int) -> DatastarRespo
 
 
 @router.get("/library", response_class=HTMLResponse)
-def desktop_library(request: Request) -> HTMLResponse:
+def desktop_library(request: Request, uploaded: str = "") -> HTMLResponse:
     db = _get_db(request)
     settings = db.get_settings()
+    upload_msg = f"Archivo subido correctamente: {uploaded}" if uploaded else ""
     signals_json, content = render_library_page(
         items=db.list_media(),
         raw_items=db.list_media(stage="raw"),
         counts=db.get_media_counts(),
         media_root=_media_root_for(settings),
+        jobs=db.list_conversion_jobs(),
+        active_job=db.get_active_conversion_job(),
+        auto_process_default=settings.get("converter_auto_process", "0") == "1",
+        upload_message=upload_msg,
     )
     return _render_shell_response(
         request,
@@ -385,6 +419,90 @@ def desktop_library(request: Request) -> HTMLResponse:
         content=content,
         body_signals=signals_json,
     )
+
+
+@router.post("/library/upload")
+async def desktop_library_upload(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    target_type: str = Form(""),
+    auto_process: str | None = Form(None),
+) -> RedirectResponse:
+    if target_type not in {"video", "ad"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Debes seleccionar un destino obligatorio: 'video' o 'ad'.",
+        )
+    db = _get_db(request)
+    settings = db.get_settings()
+    ensure_media_directories(settings)
+    folder_key = "ads_raw_folder" if target_type == "ad" else "videos_raw_folder"
+    try:
+        saved_path = await save_upload_streaming(file, target_dir=Path(settings[folder_key]))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await scan_all(db)
+    if auto_process == "1":
+        media = db.get_media_by_filepath(str(saved_path.resolve()))
+        if media is not None and media.stage == "raw" and media.format_status != "error":
+            _get_converter(request).enqueue_media(media.id)
+    broadcast_converter_state(request.app)
+    return RedirectResponse(url=f"/library?uploaded={quote(saved_path.name)}", status_code=303)
+
+
+@router.post("/converter/process/{media_id}")
+def desktop_converter_process(request: Request, media_id: int) -> DatastarResponse:
+    try:
+        _get_converter(request).enqueue_media(media_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return DatastarResponse(_converter_panel_events(request))
+
+
+@router.post("/converter/process-all")
+def desktop_converter_process_all(request: Request) -> DatastarResponse:
+    _get_converter(request).enqueue_all_raw()
+    return DatastarResponse(_converter_panel_events(request))
+
+
+@router.post("/converter/jobs/{job_id}/cancel")
+async def desktop_converter_cancel(request: Request, job_id: int) -> DatastarResponse:
+    await _get_converter(request).cancel_job(job_id)
+    return DatastarResponse(_converter_panel_events(request))
+
+
+@router.post("/settings/converter")
+def save_converter_settings(
+    request: Request,
+    converter_max_height: str = Form("1080"),
+    converter_crf: str = Form("23"),
+    converter_audio_bitrate: str = Form("192k"),
+    converter_threads: str = Form("0"),
+    raw_post_action: str = Form("move_to_backup"),
+    converter_auto_process: str | None = Form(None),
+) -> RedirectResponse:
+    if converter_max_height not in {"720", "1080"}:
+        raise HTTPException(status_code=422, detail="Resolución máxima inválida")
+    if converter_audio_bitrate not in {"128k", "192k", "256k"}:
+        raise HTTPException(status_code=422, detail="Bitrate de audio inválido")
+    if raw_post_action not in {"move_to_backup", "delete"}:
+        raise HTTPException(status_code=422, detail="Acción post-procesado inválida")
+    crf = _validate_int_range(converter_crf, low=16, high=35, label="CRF")
+    threads = _validate_int_range(converter_threads, low=0, high=64, label="Hilos")
+    _get_db(request).set_settings(
+        {
+            "converter_max_height": converter_max_height,
+            "converter_crf": str(crf),
+            "converter_audio_bitrate": converter_audio_bitrate,
+            "converter_threads": str(threads),
+            "raw_post_action": raw_post_action,
+            "converter_auto_process": "1" if converter_auto_process == "1" else "0",
+        }
+    )
+    return RedirectResponse(url="/settings?saved=1", status_code=303)
 
 
 @router.get("/ads", response_class=HTMLResponse)
@@ -538,10 +656,20 @@ async def desktop_library_scan(request: Request, signals: ReadSignals) -> Datast
     counts = db.get_media_counts()
     search, active_filter = _extract_filter_signals(request, signals)
     items = _filter_media(db, search=search, active_filter=active_filter)
+    raw_items = db.list_media(stage="raw")
     return DatastarResponse(
         [
             SSE.patch_elements(str(render_library_stats(counts, _media_root_for(settings)))),
             SSE.patch_elements(str(render_media_list(items))),
+            SSE.patch_elements(
+                str(
+                    render_converter_panel(
+                        raw_items,
+                        jobs=db.list_conversion_jobs(),
+                        active_job=db.get_active_conversion_job(),
+                    )
+                )
+            ),
         ]
     )
 

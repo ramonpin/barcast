@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
+from urllib.parse import quote
 
 import htpy as h
 from datastar_py.fastapi import DatastarResponse, ReadSignals
 from datastar_py.fastapi import ServerSentEventGenerator as SSE
 from datastar_py.sse import DatastarEvent
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.broadcast import broadcast_ads_state, broadcast_connection_state, broadcast_player_state
+from app.broadcast import (
+    broadcast_ads_state,
+    broadcast_connection_state,
+    broadcast_converter_state,
+    broadcast_player_state,
+)
 from app.chromecast import ChromecastBackend
+from app.converter import ConverterService, save_upload_streaming
 from app.database import Database
 from app.events import EventBus
 from app.player import PlayerEngine, describe_ad_status, parse_hhmm
-from app.scanner import scan_all
+from app.scanner import ensure_media_directories, scan_all
+from app.ui.desktop.converter_ui import build_converter_signals
 from app.ui.desktop.player_bar import build_player_signals
 from app.ui.mobile.ads_view import render_mobile_ads_page, render_mobile_ads_pool
 from app.ui.mobile.converter_view import (
@@ -58,6 +67,29 @@ def _get_bus(request: Request) -> EventBus:
 
 def _get_player(request: Request) -> PlayerEngine:
     return request.app.state.player
+
+
+def _get_converter(request: Request) -> ConverterService:
+    return request.app.state.converter
+
+
+def _mobile_converter_events(request: Request) -> list[DatastarEvent]:
+    db = _get_db(request)
+    active_job = db.get_active_conversion_job()
+    return [
+        SSE.patch_signals(build_converter_signals(active_job)),
+        SSE.patch_elements(
+            str(
+                render_mobile_converter_content(
+                    db.list_media(stage="raw"),
+                    db.get_media_counts(),
+                    _media_root_for(db.get_settings()),
+                    jobs=db.list_conversion_jobs(),
+                    active_job=active_job,
+                )
+            )
+        ),
+    ]
 
 
 def _media_root_for(settings: dict[str, str]) -> str:
@@ -161,6 +193,10 @@ async def mobile_events(request: Request, view: str = "player") -> DatastarRespo
     ]
     if safe_view == "player":
         initial.append(_mobile_signals_event(request))
+    elif safe_view == "converter":
+        initial.append(
+            SSE.patch_signals(build_converter_signals(_get_db(request).get_active_conversion_job()))
+        )
     return DatastarResponse(bus.stream(sub, initial_events=initial))
 
 
@@ -577,30 +613,89 @@ def mobile_ad_priority(request: Request, media_id: int, priority: int) -> Datast
 
 
 @router.get("/converter", response_class=HTMLResponse)
-def mobile_converter(request: Request) -> HTMLResponse:
+def mobile_converter(request: Request, uploaded: str = "") -> HTMLResponse:
     db = _get_db(request)
+    settings = db.get_settings()
+    upload_msg = f"Subido correctamente: {uploaded}" if uploaded else ""
+    signals_json, content = render_mobile_converter_page(
+        raw_items=db.list_media(stage="raw"),
+        counts=db.get_media_counts(),
+        media_root=_media_root_for(settings),
+        jobs=db.list_conversion_jobs(),
+        active_job=db.get_active_conversion_job(),
+        auto_process_default=settings.get("converter_auto_process", "0") == "1",
+        upload_message=upload_msg,
+    )
     return _render_shell(
         request,
         title="Conversor",
         active_tab="converter",
-        content=render_mobile_converter_page(
-            raw_items=db.list_media(stage="raw"),
-            counts=db.get_media_counts(),
-            media_root=_media_root_for(db.get_settings()),
-        ),
+        content=content,
+        body_signals=signals_json,
     )
+
+
+@router.post("/converter/upload")
+async def mobile_converter_upload(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    target_type: str = Form(""),
+    auto_process: str | None = Form(None),
+) -> RedirectResponse:
+    if target_type not in {"video", "ad"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Debes seleccionar un destino obligatorio: 'video' o 'ad'.",
+        )
+    db = _get_db(request)
+    settings = db.get_settings()
+    ensure_media_directories(settings)
+    folder_key = "ads_raw_folder" if target_type == "ad" else "videos_raw_folder"
+    try:
+        saved_path = await save_upload_streaming(file, target_dir=Path(settings[folder_key]))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await scan_all(db)
+    if auto_process == "1":
+        media = db.get_media_by_filepath(str(saved_path.resolve()))
+        if media is not None and media.stage == "raw" and media.format_status != "error":
+            _get_converter(request).enqueue_media(media.id)
+    broadcast_converter_state(request.app)
+    return RedirectResponse(
+        url=f"/m/converter?uploaded={quote(saved_path.name)}",
+        status_code=303,
+    )
+
+
+@router.post("/converter/process/{media_id}")
+def mobile_converter_process(request: Request, media_id: int) -> DatastarResponse:
+    try:
+        _get_converter(request).enqueue_media(media_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return DatastarResponse(_mobile_converter_events(request))
+
+
+@router.post("/converter/process-all")
+def mobile_converter_process_all(request: Request) -> DatastarResponse:
+    _get_converter(request).enqueue_all_raw()
+    return DatastarResponse(_mobile_converter_events(request))
+
+
+@router.post("/converter/jobs/{job_id}/cancel")
+async def mobile_converter_cancel(request: Request, job_id: int) -> DatastarResponse:
+    await _get_converter(request).cancel_job(job_id)
+    return DatastarResponse(_mobile_converter_events(request))
 
 
 @router.post("/converter/scan")
 async def mobile_converter_scan(request: Request) -> DatastarResponse:
     db = _get_db(request)
     await scan_all(db)
-    html = render_mobile_converter_content(
-        db.list_media(stage="raw"),
-        db.get_media_counts(),
-        _media_root_for(db.get_settings()),
-    )
-    return DatastarResponse(SSE.patch_elements(str(html)))
+    return DatastarResponse(_mobile_converter_events(request))
 
 
 @router.get("/settings", response_class=HTMLResponse)

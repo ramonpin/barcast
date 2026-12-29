@@ -8,8 +8,8 @@ from pathlib import Path
 
 import htpy as h
 
-from app.database import MediaFile
-from app.ui.desktop.converter_ui import render_converter_panel
+from app.database import ConversionJob, MediaFile
+from app.ui.desktop.converter_ui import build_converter_signals, render_converter_panel
 
 FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("all", "Todos"),
@@ -151,17 +151,22 @@ def render_library_page(
     raw_items: list[MediaFile],
     counts: dict[str, int],
     media_root: str,
+    jobs: list[ConversionJob] | None = None,
+    active_job: ConversionJob | None = None,
+    auto_process_default: bool = False,
+    upload_message: str = "",
     search: str = "",
     active_filter: str = "all",
 ) -> tuple[str, h.Node]:
     """Devuelve `(body_signals_json, content)` para la pestaña `/library`."""
-    signals_json = json.dumps({"search": search, "filter": active_filter})
+    signals = {"search": search, "filter": active_filter, **build_converter_signals(active_job)}
+    signals_json = json.dumps(signals)
     content: list[h.Node] = [
         h.div(class_="page-header")[
             h.div[
                 h.h2(class_="page-title")["Biblioteca y Conversor"],
                 h.p(class_="page-subtitle")[
-                    "Catálogo de emisión (cast/) y bandejas de entrada en bruto (raw/)."
+                    "Catálogo de emisión (cast/), bandejas en bruto (raw/) y cola FFmpeg."
                 ],
             ],
             h.div(class_="header-actions")[
@@ -172,7 +177,45 @@ def render_library_page(
                 )["Sincronizar carpeta"],
             ],
         ],
+        (
+            h.div(class_="info-banner", style="border-color: var(--accent-emerald);")[
+                upload_message
+            ]
+            if upload_message
+            else None
+        ),
         render_library_stats(counts, media_root),
+        h.section(class_="card")[
+            h.h3(class_="card-title")["Subir Vídeo o Anuncio (streaming hasta 1 GB)"],
+            h.form(
+                method="post",
+                action="/library/upload",
+                enctype="multipart/form-data",
+                class_="inline-form",
+            )[
+                h.select(
+                    name="target_type",
+                    class_="select-input",
+                    aria_label="Destino de subida",
+                    required=True,
+                )[
+                    h.option(value="")["-- Selecciona destino (obligatorio) --"],
+                    h.option(value="video")["Vídeo (videos/raw/)"],
+                    h.option(value="ad")["Anuncio (anuncios/raw/)"],
+                ],
+                h.input(type="file", name="file", class_="text-input", required=True),
+                h.label(class_="checkbox-row")[
+                    h.input(
+                        type="checkbox",
+                        name="auto_process",
+                        value="1",
+                        checked=auto_process_default,
+                    ),
+                    "Procesar automáticamente al subir",
+                ],
+                h.button(type="submit", class_="btn btn-success")["Subir archivo"],
+            ],
+        ],
         h.section(class_="card")[
             h.h3(class_="card-title")["Explorador de medios"],
             # El buscador y los filtros viven FUERA de `#library-list-container`
@@ -216,6 +259,6 @@ def render_library_page(
             ],
             render_media_list(items),
         ],
-        render_converter_panel(raw_items),
+        render_converter_panel(raw_items, jobs=jobs, active_job=active_job),
     ]
     return signals_json, content

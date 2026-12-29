@@ -242,6 +242,43 @@ class PlayerStateRow:
     updated_at: str
 
 
+@dataclass(slots=True, frozen=True)
+class ConversionJob:
+    """Representación tipada de una fila en `conversion_jobs`."""
+
+    id: int
+    media_id: int | None
+    source_path: str
+    target_path: str
+    action: str
+    status: str
+    progress: int
+    speed: str | None
+    eta_sec: int | None
+    error_msg: str | None
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+
+
+def _row_to_conversion_job(row: sqlite3.Row) -> ConversionJob:
+    return ConversionJob(
+        id=int(row["id"]),
+        media_id=int(row["media_id"]) if row["media_id"] is not None else None,
+        source_path=str(row["source_path"]),
+        target_path=str(row["target_path"]),
+        action=str(row["action"]),
+        status=str(row["status"]),
+        progress=int(row["progress"]),
+        speed=str(row["speed"]) if row["speed"] is not None else None,
+        eta_sec=int(row["eta_sec"]) if row["eta_sec"] is not None else None,
+        error_msg=str(row["error_msg"]) if row["error_msg"] is not None else None,
+        created_at=str(row["created_at"]),
+        started_at=str(row["started_at"]) if row["started_at"] is not None else None,
+        finished_at=str(row["finished_at"]) if row["finished_at"] is not None else None,
+    )
+
+
 _UNSET: object = object()
 
 
@@ -1159,3 +1196,186 @@ class Database:
                 (now,),
             )
         return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Trabajos de conversión (`conversion_jobs`) y promoción raw -> cast
+    # ------------------------------------------------------------------
+
+    def update_media_format_status(self, media_id: int, format_status: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE media_files SET format_status = ?, updated_at = ? WHERE id = ?",
+                (format_status, utc_now_iso(), media_id),
+            )
+
+    def promote_media_to_cast(
+        self,
+        media_id: int,
+        *,
+        new_filepath: str,
+        file_size: int,
+        file_mtime: float,
+        duration_sec: float | None,
+        width: int | None,
+        height: int | None,
+        video_codec: str | None,
+        pix_fmt: str | None,
+        audio_codec: str | None,
+        faststart: bool,
+        thumbnail_path: str | None,
+    ) -> MediaFile:
+        """Promociona en sitio (`UPDATE`) un archivo `raw` → `cast` preservando su `id`."""
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE media_files
+                SET filepath = ?,
+                    stage = 'cast',
+                    file_size = ?,
+                    file_mtime = ?,
+                    duration_sec = ?,
+                    width = ?,
+                    height = ?,
+                    video_codec = ?,
+                    pix_fmt = ?,
+                    audio_codec = ?,
+                    faststart = ?,
+                    thumbnail_path = COALESCE(?, thumbnail_path),
+                    format_status = 'ready',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_filepath,
+                    file_size,
+                    file_mtime,
+                    duration_sec,
+                    width,
+                    height,
+                    video_codec,
+                    pix_fmt,
+                    audio_codec,
+                    int(faststart),
+                    thumbnail_path,
+                    now,
+                    media_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM media_files WHERE id = ?", (media_id,)).fetchone()
+        assert row is not None
+        return _row_to_media(row)
+
+    def create_conversion_job(
+        self,
+        media_id: int,
+        source_path: str,
+        target_path: str,
+        action: str,
+    ) -> ConversionJob:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO conversion_jobs (
+                    media_id, source_path, target_path, action, status, progress, created_at
+                ) VALUES (?, ?, ?, ?, 'queued', 0, ?)
+                """,
+                (media_id, source_path, target_path, action, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM conversion_jobs WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_conversion_job(row)
+
+    def get_conversion_job(self, job_id: int) -> ConversionJob | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM conversion_jobs WHERE id = ?", (job_id,)).fetchone()
+        return _row_to_conversion_job(row) if row is not None else None
+
+    def get_next_queued_job(self) -> ConversionJob | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM conversion_jobs
+                WHERE status = 'queued'
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+        return _row_to_conversion_job(row) if row is not None else None
+
+    def get_active_conversion_job(self) -> ConversionJob | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM conversion_jobs
+                WHERE status = 'running'
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+        return _row_to_conversion_job(row) if row is not None else None
+
+    def list_conversion_jobs(self, *, limit: int = 20) -> list[ConversionJob]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM conversion_jobs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_conversion_job(row) for row in rows]
+
+    def has_pending_job_for_media(self, media_id: int) -> bool:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM conversion_jobs
+                WHERE media_id = ? AND status IN ('queued', 'running')
+                LIMIT 1
+                """,
+                (media_id,),
+            ).fetchone()
+        return row is not None
+
+    def update_conversion_job(
+        self,
+        job_id: int,
+        *,
+        status: str | object = _UNSET,
+        progress: int | object = _UNSET,
+        speed: str | None | object = _UNSET,
+        eta_sec: int | None | object = _UNSET,
+        error_msg: str | None | object = _UNSET,
+        target_path: str | object = _UNSET,
+        started_at: str | None | object = _UNSET,
+        finished_at: str | None | object = _UNSET,
+    ) -> ConversionJob | None:
+        fields: list[tuple[str, object]] = [
+            ("status", status),
+            ("progress", progress),
+            ("speed", speed),
+            ("eta_sec", eta_sec),
+            ("error_msg", error_msg),
+            ("target_path", target_path),
+            ("started_at", started_at),
+            ("finished_at", finished_at),
+        ]
+        updates: list[str] = []
+        params: list[object] = []
+        for col, val in fields:
+            if val is not _UNSET:
+                updates.append(f"{col} = ?")
+                params.append(val)
+        if not updates:
+            return self.get_conversion_job(job_id)
+        params.append(job_id)
+
+        with self.connection() as conn:
+            conn.execute(
+                f"UPDATE conversion_jobs SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            row = conn.execute("SELECT * FROM conversion_jobs WHERE id = ?", (job_id,)).fetchone()
+        return _row_to_conversion_job(row) if row is not None else None

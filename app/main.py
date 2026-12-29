@@ -13,7 +13,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.broadcast import broadcast_connection_state, broadcast_player_state
+from app.broadcast import (
+    broadcast_connection_state,
+    broadcast_converter_progress,
+    broadcast_converter_state,
+    broadcast_player_state,
+)
 from app.chromecast import (
     ChromecastBackend,
     ConnectionState,
@@ -21,6 +26,7 @@ from app.chromecast import (
     build_mobile_url,
     create_chromecast_backend,
 )
+from app.converter import ConverterService
 from app.database import Database
 from app.events import EventBus
 from app.player import PlayerEngine, run_crash_recovery
@@ -231,14 +237,22 @@ def create_app(
             on_state_change=lambda: broadcast_player_state(application),
         )
         application.state.player = player
+        converter = ConverterService(
+            db=db,
+            on_progress=lambda job: broadcast_converter_progress(application, job),
+            on_jobs_change=lambda: broadcast_converter_state(application),
+        )
+        application.state.converter = converter
         _register_cast_listeners(application)
         if scan_on_startup:
             await scan_all(db)
 
         player.start_loop()
+        converter.start()
         try:
             yield
         finally:
+            await converter.stop()
             await player.stop_loop()
             await cast.disconnect()
 
