@@ -11,12 +11,17 @@ from pychromecast.error import RequestFailed
 
 from app import chromecast
 from app.chromecast import (
+    DEFAULT_PRELOAD_TIME_SEC,
+    CastQueueItem,
     ConnectionState,
     MediaPlaybackStatus,
     MockChromecastController,
     PyChromecastController,
+    _build_queue_item_payload,
+    _QueueStateObserver,
     build_mobile_url,
     detect_local_ip,
+    extract_slot_id,
     resolve_advertise_host,
 )
 
@@ -185,3 +190,208 @@ async def test_pychromecast_controls_idempotent_without_session_or_connection() 
     assert called is True
     assert ctrl.get_media_status().player_state == "IDLE"
     assert ctrl.get_media_status().idle_reason == "CANCELLED"
+
+
+async def test_queue_payload_and_play_media_omit_title_thumb_and_metadata() -> None:
+    item = CastQueueItem(
+        url="http://192.168.1.10:8000/stream/7?slot=42",
+        slot_id=42,
+        duration=95.0,
+    )
+    payload = _build_queue_item_payload(item)
+    assert payload["preloadTime"] == DEFAULT_PRELOAD_TIME_SEC
+    assert payload["autoplay"] is True
+    assert payload["customData"] == {"barcast_slot": 42}
+    assert "metadata" not in payload["media"]
+    assert "title" not in payload["media"]
+    assert "thumb" not in payload["media"]
+    assert payload["media"]["customData"] == {"barcast_slot": 42}
+    assert extract_slot_id(payload["media"]["customData"], payload["media"]["contentId"]) == 42
+    assert extract_slot_id(None, "http://192.168.1.10:8000/stream/7?slot=99") == 99
+
+    recorded: dict[str, Any] = {}
+
+    def _fake_play_media(url: str, content_type: str, **kwargs: Any) -> None:
+        recorded["url"] = url
+        recorded["content_type"] = content_type
+        recorded["kwargs"] = kwargs
+
+    ctrl = PyChromecastController()
+    ctrl._cast = cast(
+        Any,
+        SimpleNamespace(
+            media_controller=SimpleNamespace(
+                play_media=_fake_play_media,
+                block_until_active=lambda timeout=10.0: None,
+            )
+        ),
+    )
+    await ctrl.play_media(
+        "http://192.168.1.10:8000/stream/7",
+        title="No debe enviarse",
+        thumb="http://192.168.1.10:8000/thumbs/7",
+    )
+    assert recorded["content_type"] == "video/mp4"
+    assert "title" not in recorded["kwargs"]
+    assert "thumb" not in recorded["kwargs"]
+
+
+def test_queue_state_observer_tracks_items_and_active_slot() -> None:
+    ctrl = PyChromecastController()
+    observer = _QueueStateObserver(ctrl)
+    events: list[MediaPlaybackStatus] = []
+    ctrl.add_media_listener(events.append)
+
+    raw_status = {
+        "type": "MEDIA_STATUS",
+        "status": [
+            {
+                "mediaSessionId": 5,
+                "playerState": "PLAYING",
+                "currentItemId": 102,
+                "media": {
+                    "contentId": "http://192.168.1.10:8000/stream/9?slot=2",
+                    "customData": {"barcast_slot": 2},
+                },
+                "items": [
+                    {
+                        "itemId": 101,
+                        "customData": {"barcast_slot": 1},
+                        "media": {"contentId": "http://192.168.1.10:8000/stream/1?slot=1"},
+                    },
+                    {
+                        "itemId": 102,
+                        "customData": {"barcast_slot": 2},
+                        "media": {"contentId": "http://192.168.1.10:8000/stream/9?slot=2"},
+                    },
+                ],
+            }
+        ],
+    }
+    assert observer.receive_message(None, raw_status) is True
+    assert ctrl.get_queued_item_ids() == {1: 101, 2: 102}
+    assert ctrl.get_media_status().current_item_id == 102
+    assert ctrl.get_media_status().active_slot_id == 2
+    assert len(events) == 1
+    assert observer.receive_message(None, {"type": "PING"}) is False
+
+
+async def test_mock_chromecast_native_queue_advances_without_idle() -> None:
+    now = 50.0
+    cast_ctrl = MockChromecastController(clock=lambda: now)
+    events: list[MediaPlaybackStatus] = []
+    cast_ctrl.add_media_listener(events.append)
+    await cast_ctrl.connect()
+
+    item1 = CastQueueItem(url="http://127.0.0.1:8000/stream/1?slot=1", slot_id=1, duration=10.0)
+    item2 = CastQueueItem(url="http://127.0.0.1:8000/stream/2?slot=2", slot_id=2, duration=20.0)
+    item3 = CastQueueItem(url="http://127.0.0.1:8000/stream/3?slot=3", slot_id=3, duration=15.0)
+
+    await cast_ctrl.load_queue([item1, item2])
+    sid = cast_ctrl.get_media_status().media_session_id
+    assert cast_ctrl.get_media_status().active_slot_id == 1
+    assert cast_ctrl.get_media_status().title is None
+
+    old_cid = cast_ctrl.get_queued_item_ids()[2]
+    await cast_ctrl.queue_remove([old_cid])
+    new_cid = await cast_ctrl.queue_insert(item3)
+    assert new_cid is not None
+    assert 2 not in cast_ctrl.get_queued_item_ids()
+    assert cast_ctrl.get_queued_item_ids()[3] == new_cid
+
+    # Al terminar item1 pasa directo a item3 manteniendo media_session_id y PLAYING
+    now += 11.0
+    status = cast_ctrl.get_media_status()
+    assert status.player_state == "PLAYING"
+    assert status.media_session_id == sid
+    assert status.active_slot_id == 3
+
+    # Al terminar el último ítem sí pasa a IDLE / FINISHED
+    now += 20.0
+    end_status = cast_ctrl.get_media_status()
+    assert end_status.player_state == "IDLE"
+    assert end_status.idle_reason == "FINISHED"
+    assert [e.player_state for e in events].count("IDLE") == 1
+
+
+def test_observer_handles_intermediate_idle_with_loading_item_atomically() -> None:
+    ctrl = PyChromecastController()
+    observer = _QueueStateObserver(ctrl)
+    events: list[MediaPlaybackStatus] = []
+    ctrl.add_media_listener(events.append)
+
+    initial = {
+        "type": "MEDIA_STATUS",
+        "status": [
+            {
+                "mediaSessionId": 10,
+                "playerState": "PLAYING",
+                "currentItemId": 101,
+                "media": {
+                    "contentId": "http://192.168.1.10:8000/stream/3?slot=1",
+                    "customData": {"barcast_slot": 1},
+                    "duration": 252.0,
+                },
+                "items": [
+                    {
+                        "itemId": 101,
+                        "customData": {"barcast_slot": 1},
+                        "media": {"contentId": "http://192.168.1.10:8000/stream/3?slot=1"},
+                    },
+                    {
+                        "itemId": 102,
+                        "customData": {"barcast_slot": 2},
+                        "media": {"contentId": "http://192.168.1.10:8000/stream/6?slot=2"},
+                    },
+                ],
+            }
+        ],
+    }
+    assert observer.receive_message(None, initial) is True
+
+    # Transición intermedia real de Chromecast: IDLE/FINISHED mientras carga el ítem 102.
+    transition = {
+        "type": "MEDIA_STATUS",
+        "status": [
+            {
+                "mediaSessionId": 10,
+                "playerState": "IDLE",
+                "idleReason": "FINISHED",
+                "loadingItemId": 102,
+                "extendedStatus": {
+                    "playerState": "LOADING",
+                    "media": {"contentId": "http://192.168.1.10:8000/stream/6?slot=2"},
+                },
+            }
+        ],
+    }
+    assert observer.receive_message(None, transition) is True
+    mid = ctrl.get_media_status()
+    assert mid.player_state == "IDLE"
+    assert mid.idle_reason == "FINISHED"
+    assert mid.loading_item_id == 102
+    assert mid.active_slot_id == 1
+    assert ctrl.get_queued_item_ids() == {1: 101, 2: 102}
+
+    playing_next = {
+        "type": "MEDIA_STATUS",
+        "status": [
+            {
+                "mediaSessionId": 10,
+                "playerState": "PLAYING",
+                "currentItemId": 102,
+                "media": {
+                    "contentId": "http://192.168.1.10:8000/stream/6?slot=2",
+                    "customData": {"barcast_slot": 2},
+                    "duration": 10.0,
+                },
+            }
+        ],
+    }
+    assert observer.receive_message(None, playing_next) is True
+    after = ctrl.get_media_status()
+    assert after.player_state == "PLAYING"
+    assert after.idle_reason is None
+    assert after.loading_item_id is None
+    assert after.active_slot_id == 2
+    assert len(events) == 3

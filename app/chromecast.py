@@ -11,14 +11,31 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
+from urllib.parse import parse_qs, urlparse
 
 import pychromecast
+from pychromecast.controllers import BaseController
 from pychromecast.controllers.media import MediaStatus, MediaStatusListener
 from pychromecast.controllers.receiver import CastStatus, CastStatusListener
 from pychromecast.error import PyChromecastError
+from pychromecast.response_handler import WaitResponse
 from pychromecast.socket_client import ConnectionStatus, ConnectionStatusListener
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_PRELOAD_TIME_SEC = 15.0
+MEDIA_NAMESPACE = "urn:x-cast:com.google.cast.media"
+
+
+@dataclass(slots=True, frozen=True)
+class CastQueueItem:
+    """Ítem a enviar en la cola nativa de Chromecast."""
+
+    url: str
+    slot_id: int
+    content_type: str = "video/mp4"
+    duration: float | None = None
+    preload_time: float = DEFAULT_PRELOAD_TIME_SEC
 
 
 @dataclass(slots=True, frozen=True)
@@ -45,6 +62,36 @@ class MediaPlaybackStatus:
     duration: float = 0.0
     volume_level: float = 0.75
     volume_muted: bool = False
+    current_item_id: int | None = None
+    active_slot_id: int | None = None
+    loading_item_id: int | None = None
+
+
+def _coerce_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_slot_id(
+    custom_data: Mapping[str, Any] | None,
+    content_id: str | None,
+) -> int | None:
+    """Extrae `barcast_slot` de `customData` o del query param `?slot=` de `content_id`."""
+    if isinstance(custom_data, Mapping):
+        slot = _coerce_int(custom_data.get("barcast_slot"))
+        if slot is not None:
+            return slot
+    if not content_id:
+        return None
+    params = parse_qs(urlparse(content_id).query)
+    raw_slots = params.get("slot")
+    if not raw_slots:
+        return None
+    return _coerce_int(raw_slots[0])
 
 
 @dataclass(slots=True, frozen=True)
@@ -76,10 +123,15 @@ class ChromecastBackend(Protocol):
         self,
         url: str,
         *,
-        title: str,
+        title: str | None = None,
         thumb: str | None = None,
         duration: float | None = None,
     ) -> None: ...
+    async def load_queue(self, items: list[CastQueueItem]) -> None: ...
+    async def queue_insert(self, item: CastQueueItem) -> int | None: ...
+    async def queue_remove(self, item_ids: list[int]) -> None: ...
+    async def queue_next(self) -> bool: ...
+    def get_queued_item_ids(self) -> dict[int, int]: ...
     async def pause(self) -> None: ...
     async def play(self) -> None: ...
     async def stop(self) -> None: ...
@@ -229,6 +281,9 @@ class MockChromecastController:
         self._connection = ConnectionState()
         self._status = MediaPlaybackStatus()
         self._session_counter = 0
+        self._item_id_counter = 0
+        self._queue: list[tuple[int, CastQueueItem]] = []
+        self._queue_index: int = -1
         self._started_at: float | None = None
         self._base_position: float = 0.0
         self._media_listeners: list[MediaStatusCallback] = []
@@ -250,13 +305,37 @@ class MockChromecastController:
         for cb in tuple(self._conn_listeners):
             cb(snapshot)
 
+    def _clear_queue_state(self) -> None:
+        self._queue = []
+        self._queue_index = -1
+
+    def _activate_queue_index(self, idx: int) -> None:
+        cast_item_id, item = self._queue[idx]
+        self._queue_index = idx
+        self._started_at = self._clock()
+        self._base_position = 0.0
+        self._status = replace(
+            self._status,
+            player_state="PLAYING",
+            idle_reason=None,
+            content_id=item.url,
+            title=None,
+            current_time=0.0,
+            duration=float(item.duration) if item.duration and item.duration > 0 else 120.0,
+            current_item_id=cast_item_id,
+            active_slot_id=item.slot_id,
+        )
+
     def _advance_position(self) -> bool:
-        """Actualiza `current_time` si está en `PLAYING`; devuelve True si finalizó."""
+        """Actualiza `current_time`; avanza cola nativa o marca `FINISHED` al final."""
         if self._status.player_state != "PLAYING" or self._started_at is None:
             return False
         elapsed = max(0.0, self._clock() - self._started_at)
         pos = self._base_position + elapsed
         if self._status.duration > 0 and pos >= self._status.duration:
+            if 0 <= self._queue_index + 1 < len(self._queue):
+                self._activate_queue_index(self._queue_index + 1)
+                return True
             self._started_at = None
             self._base_position = 0.0
             self._status = replace(
@@ -304,12 +383,15 @@ class MockChromecastController:
     async def disconnect(self) -> None:
         self._started_at = None
         self._base_position = 0.0
+        self._clear_queue_state()
         self._connection = ConnectionState(status="DISCONNECTED")
         self._status = replace(
             self._status,
             player_state="IDLE",
             idle_reason=None,
             current_time=0.0,
+            current_item_id=None,
+            active_slot_id=None,
         )
         self._emit_connection()
 
@@ -317,11 +399,12 @@ class MockChromecastController:
         self,
         url: str,
         *,
-        title: str,
+        title: str | None = None,
         thumb: str | None = None,
         duration: float | None = None,
     ) -> None:
         _ = thumb
+        self._clear_queue_state()
         self._session_counter += 1
         self._started_at = self._clock()
         self._base_position = 0.0
@@ -334,8 +417,57 @@ class MockChromecastController:
             title=title,
             current_time=0.0,
             duration=float(duration) if duration and duration > 0 else 120.0,
+            current_item_id=None,
+            active_slot_id=extract_slot_id(None, url),
         )
         self._emit_media()
+
+    def _allocate_item_id(self) -> int:
+        self._item_id_counter += 1
+        return self._item_id_counter
+
+    async def load_queue(self, items: list[CastQueueItem]) -> None:
+        if not items:
+            return
+        self._queue = [(self._allocate_item_id(), item) for item in items]
+        self._session_counter += 1
+        self._status = replace(self._status, media_session_id=self._session_counter)
+        self._activate_queue_index(0)
+        self._emit_media()
+
+    async def queue_insert(self, item: CastQueueItem) -> int | None:
+        cid = self._allocate_item_id()
+        self._queue.append((cid, item))
+        return cid
+
+    async def queue_remove(self, item_ids: list[int]) -> None:
+        if not item_ids:
+            return
+        remove_set = set(item_ids)
+        new_queue: list[tuple[int, CastQueueItem]] = []
+        new_index = self._queue_index
+        for idx, entry in enumerate(self._queue):
+            if entry[0] in remove_set and idx != self._queue_index:
+                if idx < self._queue_index:
+                    new_index -= 1
+                continue
+            new_queue.append(entry)
+        self._queue = new_queue
+        self._queue_index = new_index if self._queue else -1
+
+    async def queue_next(self) -> bool:
+        return self.simulate_queue_advance()
+
+    def simulate_queue_advance(self) -> bool:
+        """Avanza al siguiente ítem precargado en la misma sesión Cast (para tests)."""
+        if 0 <= self._queue_index + 1 < len(self._queue):
+            self._activate_queue_index(self._queue_index + 1)
+            self._emit_media()
+            return True
+        return False
+
+    def get_queued_item_ids(self) -> dict[int, int]:
+        return {item.slot_id: cid for cid, item in self._queue}
 
     async def pause(self) -> None:
         finished = self._advance_position()
@@ -357,11 +489,14 @@ class MockChromecastController:
     async def stop(self) -> None:
         self._started_at = None
         self._base_position = 0.0
+        self._clear_queue_state()
         self._status = replace(
             self._status,
             player_state="IDLE",
             idle_reason="CANCELLED",
             current_time=0.0,
+            current_item_id=None,
+            active_slot_id=None,
         )
         self._emit_media()
 
@@ -432,12 +567,105 @@ def _has_active_media_session(cast: pychromecast.Chromecast) -> bool:
     return bool(mc.is_active and mc.status.media_session_id is not None)
 
 
+def _build_queue_item_payload(item: CastQueueItem) -> dict[str, Any]:
+    """Construye un `QueueItem` sin `metadata`/`title`/`thumb` para evitar el cartel en TV."""
+    return {
+        "media": {
+            "contentId": item.url,
+            "contentType": item.content_type,
+            "streamType": "BUFFERED",
+            "customData": {"barcast_slot": item.slot_id},
+        },
+        "autoplay": True,
+        "startTime": 0,
+        "preloadTime": float(item.preload_time),
+        "customData": {"barcast_slot": item.slot_id},
+    }
+
+
+def _extract_slot_from_queue_entry(entry: Mapping[str, Any]) -> int | None:
+    media_raw = entry.get("media")
+    media_map = media_raw if isinstance(media_raw, Mapping) else {}
+    slot = extract_slot_id(entry.get("customData"), None)
+    if slot is not None:
+        return slot
+    return extract_slot_id(media_map.get("customData"), media_map.get("contentId"))
+
+
+def _extract_loading_item_id(status_data: Mapping[str, Any]) -> int | None:
+    loading_id = _coerce_int(status_data.get("loadingItemId"))
+    if loading_id is not None:
+        return loading_id
+    extended = status_data.get("extendedStatus")
+    if isinstance(extended, Mapping):
+        ext_state = str(extended.get("playerState") or "").upper()
+        if ext_state in {"LOADING", "BUFFERING"}:
+            return _coerce_int(status_data.get("preloadedItemId")) or -1
+    return None
+
+
+def _snapshot_from_raw_status(
+    status_data: Mapping[str, Any],
+    previous: MediaPlaybackStatus,
+    *,
+    current_item_id: int | None,
+    loading_item_id: int | None,
+    active_slot_id: int | None,
+) -> MediaPlaybackStatus:
+    media_raw = status_data.get("media")
+    # No leer `extendedStatus.media` para no cambiar `content_id` antes de salir de IDLE.
+    media_data = media_raw if isinstance(media_raw, Mapping) else {}
+    meta_raw = media_data.get("metadata")
+    meta = meta_raw if isinstance(meta_raw, Mapping) else {}
+    raw_title = meta.get("title")
+    title = str(raw_title) if raw_title is not None else previous.title
+    raw_idle = status_data.get("idleReason")
+    idle_reason = str(raw_idle) if raw_idle is not None else None
+    media_session_id = (
+        _coerce_int(status_data.get("mediaSessionId"))
+        if "mediaSessionId" in status_data
+        else previous.media_session_id
+    )
+    raw_content_id = media_data.get("contentId")
+    content_id = str(raw_content_id) if raw_content_id else previous.content_id
+    raw_current_time = status_data.get("currentTime")
+    current_time = (
+        float(raw_current_time) if raw_current_time is not None else previous.current_time
+    )
+    raw_duration = media_data.get("duration")
+    duration = float(raw_duration) if raw_duration is not None else previous.duration
+    return MediaPlaybackStatus(
+        player_state=str(status_data.get("playerState") or previous.player_state),
+        idle_reason=idle_reason,
+        media_session_id=media_session_id,
+        content_id=content_id,
+        title=title,
+        current_time=current_time,
+        duration=duration,
+        volume_level=previous.volume_level,
+        volume_muted=previous.volume_muted,
+        current_item_id=current_item_id,
+        active_slot_id=active_slot_id,
+        loading_item_id=loading_item_id,
+    )
+
+
 def _snapshot_from_pychromecast(
     status: MediaStatus,
     previous: MediaPlaybackStatus,
+    *,
+    current_item_id: int | None = None,
+    loading_item_id: int | None = None,
+    cast_item_id_to_slot: Mapping[int, int] | None = None,
 ) -> MediaPlaybackStatus:
     meta = status.media_metadata if isinstance(status.media_metadata, dict) else {}
     title = meta.get("title") or previous.title
+    resolved_item_id = current_item_id if current_item_id is not None else previous.current_item_id
+    resolved_slot = extract_slot_id(status.media_custom_data, status.content_id)
+    if resolved_slot is None and resolved_item_id is not None and cast_item_id_to_slot:
+        resolved_slot = cast_item_id_to_slot.get(resolved_item_id)
+    if resolved_slot is None:
+        resolved_slot = previous.active_slot_id
     # El volumen real del dispositivo proviene de `CastStatus` (receiver_controller);
     # `MediaStatus.volume_level` es el volumen del stream (suele reportar 1.0).
     return MediaPlaybackStatus(
@@ -450,7 +678,31 @@ def _snapshot_from_pychromecast(
         duration=float(status.duration or 0.0),
         volume_level=previous.volume_level,
         volume_muted=previous.volume_muted,
+        current_item_id=resolved_item_id,
+        active_slot_id=resolved_slot,
+        loading_item_id=loading_item_id,
     )
+
+
+class _QueueStateObserver(BaseController):
+    """Observador de solo lectura de `MEDIA_STATUS` para leer `currentItemId` e `items`."""
+
+    def __init__(self, owner: PyChromecastController) -> None:
+        super().__init__(
+            MEDIA_NAMESPACE,
+            supporting_app_id=None,
+            app_must_match=False,
+        )
+        self._owner = owner
+
+    def receive_message(self, _message: Any, _data: dict[str, Any]) -> bool:
+        if _data.get("type") != "MEDIA_STATUS":
+            return False
+        statuses = _data.get("status")
+        if isinstance(statuses, list) and statuses and isinstance(statuses[0], Mapping):
+            self._owner.handle_raw_media_status(statuses[0])
+            return True
+        return False
 
 
 class _CastStatusListenerBridge(CastStatusListener):
@@ -466,7 +718,8 @@ class _MediaListenerBridge(MediaStatusListener):
         self._owner = owner
 
     def new_media_status(self, status: MediaStatus) -> None:
-        self._owner.handle_media_status(status)
+        # `_QueueStateObserver` procesa cada `MEDIA_STATUS` atómicamente con campos de cola.
+        _ = status
 
     def load_media_failed(self, queue_item_id: int, error_code: int) -> None:
         _ = queue_item_id, error_code
@@ -493,6 +746,10 @@ class PyChromecastController:
         self._devices: list[CastDeviceInfo] = []
         self._connection = ConnectionState()
         self._status = MediaPlaybackStatus()
+        self._current_item_id: int | None = None
+        self._loading_item_id: int | None = None
+        self._slot_to_cast_item_id: dict[int, int] = {}
+        self._cast_item_id_to_slot: dict[int, int] = {}
         self._media_listeners: list[MediaStatusCallback] = []
         self._conn_listeners: list[ConnectionStatusCallback] = []
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -534,8 +791,78 @@ class PyChromecastController:
         )
         self._notify_media_listeners()
 
+    def _clear_queue_maps(self) -> None:
+        self._current_item_id = None
+        self._loading_item_id = None
+        self._slot_to_cast_item_id = {}
+        self._cast_item_id_to_slot = {}
+
+    def _rebuild_queue_maps(self, items: list[Any]) -> None:
+        slot_to_cid: dict[int, int] = {}
+        cid_to_slot: dict[int, int] = {}
+        for entry in items:
+            if not isinstance(entry, Mapping):
+                continue
+            cid = _coerce_int(entry.get("itemId"))
+            slot = _extract_slot_from_queue_entry(entry)
+            if cid is not None and slot is not None:
+                slot_to_cid[slot] = cid
+                cid_to_slot[cid] = slot
+        self._slot_to_cast_item_id = slot_to_cid
+        self._cast_item_id_to_slot = cid_to_slot
+
+    def _resolve_raw_slot(self, status_data: Mapping[str, Any]) -> int | None:
+        media_raw = status_data.get("media")
+        if isinstance(media_raw, Mapping):
+            slot = extract_slot_id(media_raw.get("customData"), media_raw.get("contentId"))
+            if slot is not None:
+                return slot
+        if self._current_item_id is not None:
+            return self._cast_item_id_to_slot.get(self._current_item_id)
+        return None
+
+    def handle_raw_media_status(
+        self,
+        status_data: Mapping[str, Any],
+        *,
+        notify: bool = True,
+    ) -> None:
+        """Actualiza atómicamente estado de reproducción, `loadingItemId` y cola."""
+        if "currentItemId" in status_data:
+            self._current_item_id = _coerce_int(status_data.get("currentItemId"))
+        self._loading_item_id = _extract_loading_item_id(status_data)
+
+        raw_items = status_data.get("items")
+        has_items = isinstance(raw_items, list) and len(raw_items) > 0
+        if isinstance(raw_items, list):
+            self._rebuild_queue_maps(raw_items)
+
+        player_state = str(status_data.get("playerState") or self._status.player_state)
+        if player_state == "IDLE" and not has_items and self._loading_item_id is None:
+            self._clear_queue_maps()
+
+        resolved_slot = self._resolve_raw_slot(status_data)
+        if resolved_slot is None and player_state != "IDLE":
+            resolved_slot = self._status.active_slot_id
+
+        self._status = _snapshot_from_raw_status(
+            status_data,
+            self._status,
+            current_item_id=self._current_item_id,
+            loading_item_id=self._loading_item_id,
+            active_slot_id=resolved_slot,
+        )
+        if notify:
+            self._notify_media_listeners()
+
     def handle_media_status(self, status: MediaStatus) -> None:
-        self._status = _snapshot_from_pychromecast(status, self._status)
+        self._status = _snapshot_from_pychromecast(
+            status,
+            self._status,
+            current_item_id=self._current_item_id,
+            loading_item_id=self._loading_item_id,
+            cast_item_id_to_slot=self._cast_item_id_to_slot,
+        )
         self._notify_media_listeners()
 
     def handle_load_failed(self) -> None:
@@ -615,6 +942,7 @@ class PyChromecastController:
             cast, browser, info = await asyncio.to_thread(self._connect_sync, name, host)
             self._cast = cast
             self._browser = browser
+            cast.register_handler(_QueueStateObserver(self))
             cast.media_controller.register_status_listener(_MediaListenerBridge(self))
             cast.socket_client.register_connection_listener(_ConnectionListenerBridge(self))
             cast.socket_client.receiver_controller.register_status_listener(
@@ -638,33 +966,173 @@ class PyChromecastController:
     async def disconnect(self) -> None:
         async with self._lock:
             await asyncio.to_thread(self._disconnect_sync)
+            self._clear_queue_maps()
+            self._status = replace(
+                self._status,
+                player_state="IDLE",
+                idle_reason=None,
+                current_time=0.0,
+                current_item_id=None,
+                active_slot_id=None,
+                loading_item_id=None,
+            )
             self._connection = ConnectionState(status="DISCONNECTED")
             self.handle_connection_status("DISCONNECTED")
+
+    def _consume_response_status(self, response: dict[str, Any] | None) -> None:
+        if not isinstance(response, Mapping):
+            return
+        statuses = response.get("status")
+        if isinstance(statuses, list) and statuses and isinstance(statuses[0], Mapping):
+            self.handle_raw_media_status(statuses[0], notify=False)
 
     async def play_media(
         self,
         url: str,
         *,
-        title: str,
+        title: str | None = None,
         thumb: str | None = None,
         duration: float | None = None,
     ) -> None:
-        _ = duration
+        _ = title, thumb, duration
         self._capture_loop()
         async with self._lock:
             cast = self._require_cast()
+            self._clear_queue_maps()
 
             def _do_play() -> None:
                 cast.media_controller.play_media(
                     url,
                     "video/mp4",
-                    title=title,
-                    thumb=thumb,
                     stream_type="BUFFERED",
                 )
                 cast.media_controller.block_until_active(timeout=10.0)
 
             await asyncio.to_thread(_do_play)
+
+    def _send_queue_load_sync(
+        self,
+        cast: pychromecast.Chromecast,
+        items: list[CastQueueItem],
+    ) -> None:
+        payload = {
+            "type": "QUEUE_LOAD",
+            "items": [_build_queue_item_payload(item) for item in items],
+            "startIndex": 0,
+            "repeatMode": "REPEAT_OFF",
+            "currentTime": 0,
+        }
+        handler = WaitResponse(15.0, "queue load")
+        cast.media_controller.send_message(
+            payload,
+            inc_session_id=True,
+            callback_function=handler.callback,
+        )
+        handler.wait_response()
+        resp = handler.response
+        if isinstance(resp, Mapping) and resp.get("type") in {"INVALID_REQUEST", "LOAD_FAILED"}:
+            raise PyChromecastError(f"QUEUE_LOAD rechazado: {resp.get('type')}")
+        self._consume_response_status(resp)
+        cast.media_controller.block_until_active(timeout=10.0)
+
+    async def load_queue(self, items: list[CastQueueItem]) -> None:
+        if not items:
+            return
+        self._capture_loop()
+        async with self._lock:
+            cast = self._require_cast()
+            self._clear_queue_maps()
+
+            def _do_load() -> None:
+                try:
+                    self._send_queue_load_sync(cast, items)
+                except PyChromecastError as exc:
+                    logger.warning("QUEUE_LOAD falló (%s); usando play_media directo.", exc)
+                    cast.media_controller.play_media(
+                        items[0].url,
+                        "video/mp4",
+                        stream_type="BUFFERED",
+                    )
+                    cast.media_controller.block_until_active(timeout=10.0)
+
+            await asyncio.to_thread(_do_load)
+
+    async def queue_insert(self, item: CastQueueItem) -> int | None:
+        self._capture_loop()
+        async with self._lock:
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return None
+
+            def _do_insert() -> int | None:
+                payload = {
+                    "type": "QUEUE_INSERT",
+                    "mediaSessionId": cast.media_controller.status.media_session_id,
+                    "items": [_build_queue_item_payload(item)],
+                }
+                handler = WaitResponse(10.0, "queue insert")
+                cast.media_controller.send_message(
+                    payload,
+                    inc_session_id=True,
+                    callback_function=handler.callback,
+                )
+                handler.wait_response()
+                self._consume_response_status(handler.response)
+                return self._slot_to_cast_item_id.get(item.slot_id)
+
+            try:
+                return await asyncio.to_thread(_do_insert)
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en queue_insert(): %s", exc)
+                return None
+
+    async def queue_remove(self, item_ids: list[int]) -> None:
+        if not item_ids:
+            return
+        async with self._lock:
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return
+
+            def _do_remove() -> None:
+                payload = {
+                    "type": "QUEUE_REMOVE",
+                    "mediaSessionId": cast.media_controller.status.media_session_id,
+                    "itemIds": list(item_ids),
+                }
+                handler = WaitResponse(10.0, "queue remove")
+                cast.media_controller.send_message(
+                    payload,
+                    inc_session_id=True,
+                    callback_function=handler.callback,
+                )
+                handler.wait_response()
+                self._consume_response_status(handler.response)
+
+            try:
+                await asyncio.to_thread(_do_remove)
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en queue_remove(): %s", exc)
+                return
+            for cid in item_ids:
+                slot = self._cast_item_id_to_slot.pop(cid, None)
+                if slot is not None:
+                    self._slot_to_cast_item_id.pop(slot, None)
+
+    async def queue_next(self) -> bool:
+        async with self._lock:
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return False
+            try:
+                await asyncio.to_thread(cast.media_controller.queue_next, 10.0)
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en queue_next(): %s", exc)
+                return False
+            return True
+
+    def get_queued_item_ids(self) -> dict[int, int]:
+        return dict(self._slot_to_cast_item_id)
 
     async def pause(self) -> None:
         async with self._lock:
@@ -694,11 +1162,15 @@ class PyChromecastController:
                     await asyncio.to_thread(cast.media_controller.stop)
                 except PyChromecastError as exc:
                     logger.warning("Ignorando error en stop(): %s", exc)
+            self._clear_queue_maps()
             self._status = replace(
                 self._status,
                 player_state="IDLE",
                 idle_reason="CANCELLED",
                 current_time=0.0,
+                current_item_id=None,
+                active_slot_id=None,
+                loading_item_id=None,
             )
             self._notify_media_listeners()
 

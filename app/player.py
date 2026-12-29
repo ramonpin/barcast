@@ -5,22 +5,27 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
 from app.chromecast import (
+    DEFAULT_PRELOAD_TIME_SEC,
+    CastQueueItem,
     ChromecastBackend,
     MediaPlaybackStatus,
     build_server_base_url,
+    extract_slot_id,
 )
 from app.database import Database, MediaFile, PlayerStateRow, QueueItem, utc_now_iso
 from app.events import EventBus
 
 MAX_CONSECUTIVE_ERRORS = 3
+MAX_TRACKED_SLOTS = 16
 
 
 class PlayerFSMState(StrEnum):
@@ -212,6 +217,10 @@ class AdInjector:
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._rng: random.Random = rng or random.Random()
 
+    def now(self) -> datetime:
+        """Devuelve la fecha/hora actual del reloj configurado."""
+        return self._clock()
+
     def _mode_triggers(
         self,
         settings: Mapping[str, str],
@@ -373,6 +382,34 @@ def _clamp_volume(level: float) -> float:
     return max(0.0, min(1.0, round(float(level), 2)))
 
 
+@dataclass(slots=True, frozen=True)
+class PlannedSlot:
+    """Elemento planificado para la cola nativa sin efectos secundarios prematuros."""
+
+    slot_id: int
+    media: MediaFile
+    is_ad: bool
+    queue_item_id: int | None
+    is_auto_ad: bool = False
+    new_videos_since_last_ad: int | None = None
+    record_last_ad_at: bool = False
+    new_shuffle_bag_json: str | None = None
+    next_pending_auto_ads: int | None = None
+    loop_media_ids: tuple[int, ...] = ()
+
+
+def _same_planned_target(a: PlannedSlot | None, b: PlannedSlot | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return (
+        a.media.id == b.media.id
+        and a.is_ad == b.is_ad
+        and a.queue_item_id == b.queue_item_id
+        and a.is_auto_ad == b.is_auto_ad
+        and a.loop_media_ids == b.loop_media_ids
+    )
+
+
 class PlayerEngine:
     """Orquesta reproducción autónoma, cola persistida, volumen y anuncios."""
 
@@ -395,6 +432,9 @@ class PlayerEngine:
         self._lock = asyncio.Lock()
         self._loop_task: asyncio.Task[None] | None = None
         self._pending_status_queue: asyncio.Queue[MediaPlaybackStatus] = asyncio.Queue()
+        self._wake_event = asyncio.Event()
+        self._needs_preload_sync = False
+        self._last_heartbeat_at = 0.0
 
         self._pre_load_session_id: int | None = None
         self._active_media_session_id: int | None = None
@@ -403,6 +443,12 @@ class PlayerEngine:
         self._pending_auto_ads_remaining = 0
         self._ad_volume_active = False
         self._last_ad_media_id: int | None = None
+
+        self._slot_counter = 0
+        self._current_slot: PlannedSlot | None = None
+        self._preloaded_slot: PlannedSlot | None = None
+        self._preloaded_cast_item_id: int | None = None
+        self._slots_by_id: dict[int, PlannedSlot] = {}
 
     def _notify_ui(self) -> None:
         if self._on_state_change is not None:
@@ -416,8 +462,14 @@ class PlayerEngine:
         return self._get_current_media_unsafe()
 
     def queue_media_status(self, status: MediaPlaybackStatus) -> None:
-        """Encola un evento de `MediaStatusListener` para procesado asíncrono."""
+        """Encola un evento de `MediaStatusListener` y despierta el bucle al instante."""
         self._pending_status_queue.put_nowait(status)
+        self._wake_event.set()
+
+    def request_preload_sync(self) -> None:
+        """Solicita recalcular y sustituir en caliente el siguiente ítem precargado."""
+        self._needs_preload_sync = True
+        self._wake_event.set()
 
     async def _ensure_connected(self) -> None:
         if self.chromecast.get_connection_state().status == "CONNECTED":
@@ -462,6 +514,236 @@ class PlayerEngine:
         if self.chromecast.get_connection_state().status == "CONNECTED":
             await self.chromecast.set_volume(base_vol)
 
+    def _allocate_slot(
+        self,
+        media: MediaFile,
+        *,
+        is_ad: bool,
+        queue_item_id: int | None,
+        is_auto_ad: bool = False,
+        new_videos_since_last_ad: int | None = None,
+        record_last_ad_at: bool = False,
+        new_shuffle_bag_json: str | None = None,
+        next_pending_auto_ads: int | None = None,
+        loop_media_ids: tuple[int, ...] = (),
+    ) -> PlannedSlot:
+        self._slot_counter += 1
+        slot = PlannedSlot(
+            slot_id=self._slot_counter,
+            media=media,
+            is_ad=is_ad,
+            queue_item_id=queue_item_id,
+            is_auto_ad=is_auto_ad,
+            new_videos_since_last_ad=new_videos_since_last_ad,
+            record_last_ad_at=record_last_ad_at,
+            new_shuffle_bag_json=new_shuffle_bag_json,
+            next_pending_auto_ads=next_pending_auto_ads,
+            loop_media_ids=loop_media_ids,
+        )
+        self._slots_by_id[slot.slot_id] = slot
+        if len(self._slots_by_id) > MAX_TRACKED_SLOTS:
+            oldest = sorted(self._slots_by_id)[: len(self._slots_by_id) - MAX_TRACKED_SLOTS]
+            for old_id in oldest:
+                self._slots_by_id.pop(old_id, None)
+        return slot
+
+    def _clear_slot_tracking(self) -> None:
+        self._current_slot = None
+        self._preloaded_slot = None
+        self._preloaded_cast_item_id = None
+        self._slots_by_id.clear()
+
+    def _build_cast_queue_item(self, slot: PlannedSlot) -> CastQueueItem:
+        settings = self.db.get_settings()
+        base_url = build_server_base_url(
+            settings, target_ip=self.chromecast.get_connection_state().host
+        )
+        stream_url = f"{base_url}/stream/{slot.media.id}?slot={slot.slot_id}"
+        return CastQueueItem(
+            url=stream_url,
+            slot_id=slot.slot_id,
+            content_type="video/mp4",
+            duration=slot.media.duration_sec,
+            preload_time=DEFAULT_PRELOAD_TIME_SEC,
+        )
+
+    def _prepare_loop_media_ids(self) -> tuple[int, ...]:
+        state = self.db.get_player_state()
+        if state.active_playlist_id is None:
+            return ()
+        playlist = self.db.get_playlist(state.active_playlist_id)
+        if playlist is None or not playlist.loop:
+            return ()
+        items = self.db.get_playlist_items(playlist.id)
+        media_ids = [it.media_id for it in items if it.media.stage == "cast"]
+        if not media_ids:
+            return ()
+        if playlist.shuffle:
+            random.shuffle(media_ids)
+        return tuple(media_ids)
+
+    def _plan_next_queue_or_loop_slot(
+        self,
+        current_queue_item_id: int | None,
+        *,
+        new_videos_since_last_ad: int | None = None,
+    ) -> PlannedSlot | None:
+        next_item = self._find_next_queue_item(current_queue_item_id)
+        if next_item is not None:
+            is_ad = next_item.source == "ad_manual" or next_item.media.media_type == "ad"
+            return self._allocate_slot(
+                next_item.media,
+                is_ad=is_ad,
+                queue_item_id=next_item.id,
+                new_videos_since_last_ad=0 if is_ad else new_videos_since_last_ad,
+                record_last_ad_at=is_ad,
+                next_pending_auto_ads=0 if is_ad else None,
+            )
+        loop_ids = self._prepare_loop_media_ids()
+        if not loop_ids:
+            return None
+        first_media = self.db.get_media_by_id(loop_ids[0])
+        if first_media is None or first_media.stage != "cast":
+            return None
+        is_ad = first_media.media_type == "ad"
+        return self._allocate_slot(
+            first_media,
+            is_ad=is_ad,
+            queue_item_id=None,
+            new_videos_since_last_ad=0 if is_ad else new_videos_since_last_ad,
+            record_last_ad_at=is_ad,
+            next_pending_auto_ads=0 if is_ad else None,
+            loop_media_ids=loop_ids,
+        )
+
+    def _estimated_finish_time(self, current: PlannedSlot) -> datetime:
+        base_now = self.ad_injector.now()
+        duration = current.media.duration_sec
+        if not duration or duration <= 0:
+            return base_now
+        status = self.chromecast.get_media_status()
+        elapsed = status.current_time if status.active_slot_id == current.slot_id else 0.0
+        remaining = max(0.0, duration - elapsed)
+        return base_now + timedelta(seconds=remaining)
+
+    def _plan_next_slot_after_ad(self, current: PlannedSlot) -> PlannedSlot | None:
+        if self._pending_auto_ads_remaining > 0:
+            settings = self.db.get_settings()
+            state = self.db.get_player_state()
+            chosen, new_bag = self.ad_injector.pick_next_ad(
+                self.db,
+                settings,
+                state,
+                last_ad_id=current.media.id,
+            )
+            if chosen is not None:
+                return self._allocate_slot(
+                    chosen,
+                    is_ad=True,
+                    queue_item_id=current.queue_item_id,
+                    is_auto_ad=True,
+                    new_shuffle_bag_json=new_bag,
+                    next_pending_auto_ads=self._pending_auto_ads_remaining - 1,
+                )
+        return self._plan_next_queue_or_loop_slot(current.queue_item_id)
+
+    def _plan_next_slot(self, current: PlannedSlot) -> PlannedSlot | None:
+        """Calcula el siguiente `PlannedSlot` sin mutar SQLite ni estado del motor."""
+        if current.is_ad:
+            return self._plan_next_slot_after_ad(current)
+
+        state = self.db.get_player_state()
+        projected_videos = state.videos_since_last_ad + 1
+        next_item = self._find_next_queue_item(current.queue_item_id)
+        if next_item is not None and next_item.source == "ad_manual":
+            return self._allocate_slot(
+                next_item.media,
+                is_ad=True,
+                queue_item_id=next_item.id,
+                new_videos_since_last_ad=0,
+                record_last_ad_at=True,
+                next_pending_auto_ads=0,
+            )
+
+        settings = self.db.get_settings()
+        projected_state = replace(state, videos_since_last_ad=projected_videos)
+        break_count = self.ad_injector.should_trigger_break(
+            settings,
+            projected_state,
+            finished_duration_sec=current.media.duration_sec,
+            now=self._estimated_finish_time(current),
+        )
+        if break_count > 0:
+            chosen, new_bag = self.ad_injector.pick_next_ad(
+                self.db,
+                settings,
+                state,
+                last_ad_id=self._last_ad_media_id,
+            )
+            if chosen is not None:
+                return self._allocate_slot(
+                    chosen,
+                    is_ad=True,
+                    queue_item_id=current.queue_item_id,
+                    is_auto_ad=True,
+                    new_videos_since_last_ad=0,
+                    record_last_ad_at=True,
+                    new_shuffle_bag_json=new_bag,
+                    next_pending_auto_ads=break_count - 1,
+                )
+
+        return self._plan_next_queue_or_loop_slot(
+            current.queue_item_id,
+            new_videos_since_last_ad=projected_videos,
+        )
+
+    async def _commit_slot_activation(self, slot: PlannedSlot) -> None:
+        queue_item_id = slot.queue_item_id
+        if slot.loop_media_ids:
+            new_queue = self.db.replace_queue_from_media_ids(
+                list(slot.loop_media_ids),
+                source="playlist",
+            )
+            queue_item_id = new_queue[0].id if new_queue else None
+
+        updates: dict[str, object] = {
+            "current_queue_item_id": queue_item_id,
+            "current_media_id": slot.media.id,
+            "current_is_ad": slot.is_ad,
+        }
+        if slot.new_videos_since_last_ad is not None:
+            updates["videos_since_last_ad"] = slot.new_videos_since_last_ad
+        if slot.record_last_ad_at:
+            updates["last_ad_at"] = utc_now_iso()
+        if slot.new_shuffle_bag_json is not None:
+            updates["shuffle_bag_json"] = slot.new_shuffle_bag_json
+        self.db.update_player_state(**updates)  # type: ignore[arg-type]
+
+        if slot.next_pending_auto_ads is not None:
+            self._pending_auto_ads_remaining = slot.next_pending_auto_ads
+
+        if slot.is_ad:
+            await self._apply_ad_volume_if_needed()
+            self._last_ad_media_id = slot.media.id
+        else:
+            await self._restore_base_volume_if_needed()
+
+        committed = replace(slot, queue_item_id=queue_item_id)
+        self._current_slot = committed
+        self._slots_by_id[committed.slot_id] = committed
+
+    async def _ensure_next_preloaded(self) -> None:
+        if self._current_slot is None:
+            return
+        next_slot = self._plan_next_slot(self._current_slot)
+        if next_slot is None:
+            self._preloaded_slot = None
+            self._preloaded_cast_item_id = None
+            return
+        cast_id = await self.chromecast.queue_insert(self._build_cast_queue_item(next_slot))
+        self._preloaded_slot = next_slot
+        self._preloaded_cast_item_id = cast_id
+
     async def _launch_media_on_cast(
         self,
         media: MediaFile,
@@ -470,36 +752,38 @@ class PlayerEngine:
         queue_item_id: int | None,
     ) -> None:
         await self._ensure_connected()
-        if is_ad:
-            await self._apply_ad_volume_if_needed()
-            self._last_ad_media_id = media.id
-        else:
-            await self._restore_base_volume_if_needed()
+        self._clear_slot_tracking()
 
-        settings = self.db.get_settings()
-        base_url = build_server_base_url(
-            settings, target_ip=self.chromecast.get_connection_state().host
+        current_slot = self._allocate_slot(
+            media,
+            is_ad=is_ad,
+            queue_item_id=queue_item_id,
         )
-        stream_url = f"{base_url}/stream/{media.id}"
-        thumb_url = f"{base_url}/thumbs/{media.id}" if media.thumbnail_path else None
+        await self._commit_slot_activation(current_slot)
+        next_slot = self._plan_next_slot(current_slot)
+
+        cast_items = [self._build_cast_queue_item(current_slot)]
+        if next_slot is not None:
+            cast_items.append(self._build_cast_queue_item(next_slot))
 
         self._pre_load_session_id = self.chromecast.get_media_status().media_session_id
         self._active_media_session_id = None
         self.fsm_state = PlayerFSMState.LOADING
-        self.db.update_player_state(
-            current_queue_item_id=queue_item_id,
-            current_media_id=media.id,
-            current_is_ad=is_ad,
-        )
-        await self.chromecast.play_media(
-            stream_url,
-            title=media.title,
-            thumb=thumb_url,
-            duration=media.duration_sec,
-        )
+        await self.chromecast.load_queue(cast_items)
+
+        if next_slot is not None:
+            self._preloaded_slot = next_slot
+            self._preloaded_cast_item_id = self.chromecast.get_queued_item_ids().get(
+                next_slot.slot_id
+            )
+
         post_status = self.chromecast.get_media_status()
-        if post_status.player_state in {"PLAYING", "PAUSED"}:
+        if (
+            post_status.media_session_id is not None
+            and post_status.media_session_id != self._pre_load_session_id
+        ):
             self._active_media_session_id = post_status.media_session_id
+        if post_status.player_state in {"PLAYING", "PAUSED"}:
             self.fsm_state = (
                 PlayerFSMState.PLAYING
                 if post_status.player_state == "PLAYING"
@@ -623,6 +907,14 @@ class PlayerEngine:
     def _should_ignore_idle(self, status: MediaPlaybackStatus) -> bool:
         if self.fsm_state == PlayerFSMState.STOPPED:
             return True
+        if status.loading_item_id is not None:
+            return True
+        if (
+            self._active_media_session_id is not None
+            and status.media_session_id is not None
+            and status.media_session_id != self._active_media_session_id
+        ):
+            return True
         if self.fsm_state == PlayerFSMState.LOADING:
             if (
                 status.media_session_id is None
@@ -648,6 +940,7 @@ class PlayerEngine:
 
         if reason == "CANCELLED":
             self._pending_auto_ads_remaining = 0
+            self._clear_slot_tracking()
             await self._restore_base_volume_if_needed()
             self.fsm_state = PlayerFSMState.STOPPED
             self._notify_ui()
@@ -656,6 +949,7 @@ class PlayerEngine:
         if reason in {"ERROR", "INTERRUPTED"}:
             self._consecutive_errors += 1
             self._pending_auto_ads_remaining = 0
+            self._clear_slot_tracking()
             await self._restore_base_volume_if_needed()
             if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 self.fsm_state = PlayerFSMState.STOPPED
@@ -663,20 +957,69 @@ class PlayerEngine:
                 return
             await self._advance_to_next_queue_item()
 
+    async def _handle_native_slot_transition(self, status: MediaPlaybackStatus) -> bool:
+        slot_id = status.active_slot_id or extract_slot_id(None, status.content_id)
+        if slot_id is None or slot_id not in self._slots_by_id:
+            return False
+        if self._current_slot is not None and slot_id == self._current_slot.slot_id:
+            return False
+        new_slot = self._slots_by_id[slot_id]
+        self._preloaded_slot = None
+        self._preloaded_cast_item_id = None
+        self._consecutive_errors = 0
+        await self._commit_slot_activation(new_slot)
+        await self._ensure_next_preloaded()
+        self._notify_ui()
+        return True
+
+    def _is_stale_active_session(self, status: MediaPlaybackStatus) -> bool:
+        return (
+            self._active_media_session_id is not None
+            and status.media_session_id is not None
+            and status.media_session_id == self._pre_load_session_id
+            and self._pre_load_session_id != self._active_media_session_id
+        )
+
     async def process_media_status(self, status: MediaPlaybackStatus) -> None:
         """Procesa de forma serializada un cambio de estado del Chromecast."""
         async with self._lock:
-            if status.player_state == "PLAYING":
+            if status.player_state in {"PLAYING", "PAUSED", "BUFFERING"}:
+                if self._is_stale_active_session(status):
+                    return
+                await self._handle_native_slot_transition(status)
                 self._active_media_session_id = status.media_session_id
-                self._consecutive_errors = 0
-                self.fsm_state = PlayerFSMState.PLAYING
-                return
-            if status.player_state == "PAUSED":
-                self._active_media_session_id = status.media_session_id
-                self.fsm_state = PlayerFSMState.PAUSED
+                if status.player_state == "PLAYING":
+                    self._consecutive_errors = 0
+                    self.fsm_state = PlayerFSMState.PLAYING
+                elif status.player_state == "PAUSED":
+                    self.fsm_state = PlayerFSMState.PAUSED
                 return
             if status.player_state == "IDLE":
                 await self._handle_idle_status(status)
+
+    async def sync_preloaded_next(self) -> None:
+        """Sustituye el ítem precargado en Chromecast si cambió la cola o reglas de anuncios."""
+        async with self._lock:
+            if self.fsm_state not in {PlayerFSMState.PLAYING, PlayerFSMState.PAUSED}:
+                return
+            if self._current_slot is None:
+                return
+            desired = self._plan_next_slot(self._current_slot)
+            if _same_planned_target(desired, self._preloaded_slot):
+                return
+            old_cast_id = self._preloaded_cast_item_id
+            if old_cast_id is None and self._preloaded_slot is not None:
+                old_cast_id = self.chromecast.get_queued_item_ids().get(
+                    self._preloaded_slot.slot_id
+                )
+            if old_cast_id is not None:
+                await self.chromecast.queue_remove([old_cast_id])
+            self._preloaded_slot = None
+            self._preloaded_cast_item_id = None
+            if desired is not None:
+                cast_id = await self.chromecast.queue_insert(self._build_cast_queue_item(desired))
+                self._preloaded_slot = desired
+                self._preloaded_cast_item_id = cast_id
 
     # ------------------------------------------------------------------
     # Acciones públicas invocadas desde rutas HTTP / Datastar
@@ -724,6 +1067,7 @@ class PlayerEngine:
     def enqueue_media(self, media_id: int) -> QueueItem:
         media = self._require_cast_media(media_id)
         item = self.db.enqueue_media(media.id, source="manual")
+        self.request_preload_sync()
         self._notify_ui()
         return item
 
@@ -751,13 +1095,35 @@ class PlayerEngine:
             chosen.id,
             source="ad_manual",
         )
+        self.request_preload_sync()
         self._notify_ui()
         return item
+
+    def _can_skip_via_native_queue(self) -> bool:
+        preloaded = self._preloaded_slot
+        if preloaded is None or preloaded.is_auto_ad:
+            return False
+        state = self.db.get_player_state()
+        next_item = self._find_next_queue_item(state.current_queue_item_id)
+        if next_item is not None:
+            return (
+                preloaded.queue_item_id == next_item.id and preloaded.media.id == next_item.media.id
+            )
+        return bool(preloaded.loop_media_ids)
 
     async def skip_next(self) -> None:
         async with self._lock:
             self._pending_auto_ads_remaining = 0
             self._handled_finished_session_id = None
+            if self._can_skip_via_native_queue() and self._preloaded_slot is not None:
+                target_slot = self._preloaded_slot
+                if await self.chromecast.queue_next():
+                    self._preloaded_slot = None
+                    self._preloaded_cast_item_id = None
+                    await self._commit_slot_activation(target_slot)
+                    await self._ensure_next_preloaded()
+                    self._notify_ui()
+                    return
             await self._restore_base_volume_if_needed()
             await self._advance_to_next_queue_item()
 
@@ -775,6 +1141,7 @@ class PlayerEngine:
     async def stop(self) -> None:
         async with self._lock:
             self._pending_auto_ads_remaining = 0
+            self._clear_slot_tracking()
             await self.chromecast.stop()
             await self._restore_base_volume_if_needed()
             self.fsm_state = PlayerFSMState.STOPPED
@@ -804,18 +1171,21 @@ class PlayerEngine:
     def remove_queue_item(self, item_id: int) -> bool:
         removed = self.db.remove_queue_item(item_id)
         if removed:
+            self.request_preload_sync()
             self._notify_ui()
         return removed
 
     def move_queue_item(self, item_id: int, direction: int) -> bool:
         moved = self.db.move_queue_item(item_id, direction)
         if moved:
+            self.request_preload_sync()
             self._notify_ui()
         return moved
 
     def shuffle_queue(self) -> list[QueueItem]:
         state = self.db.get_player_state()
         items = self.db.shuffle_queue_after(state.current_queue_item_id)
+        self.request_preload_sync()
         self._notify_ui()
         return items
 
@@ -829,6 +1199,7 @@ class PlayerEngine:
         count = self.db.clear_queue(keep_item_id=keep)
         if keep is None:
             self.db.update_player_state(active_playlist_id=None, current_queue_item_id=None)
+        self.request_preload_sync()
         self._notify_ui()
         return count
 
@@ -844,22 +1215,37 @@ class PlayerEngine:
                 break
             await self.process_media_status(status)
 
+    def _has_active_player_subscribers(self) -> bool:
+        return (
+            self.event_bus.subscriber_count(channel="desktop", view="panel") > 0
+            or self.event_bus.subscriber_count(channel="mobile", view="player") > 0
+        )
+
+    async def _heartbeat_tick(self) -> None:
+        status = self.chromecast.get_media_status()
+        if status.player_state == "IDLE" and self.fsm_state in {
+            PlayerFSMState.PLAYING,
+            PlayerFSMState.PAUSED,
+            PlayerFSMState.LOADING,
+        }:
+            await self.process_media_status(status)
+        if self._has_active_player_subscribers() and status.player_state in {"PLAYING", "PAUSED"}:
+            self._notify_ui()
+
     async def _run_loop(self) -> None:
+        self._last_heartbeat_at = time.monotonic()
         while True:
-            await asyncio.sleep(1.0)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._wake_event.wait(), timeout=1.0)
+            self._wake_event.clear()
             await self._drain_status_events()
-            status = self.chromecast.get_media_status()
-            if status.player_state == "IDLE" and self.fsm_state in {
-                PlayerFSMState.PLAYING,
-                PlayerFSMState.PAUSED,
-                PlayerFSMState.LOADING,
-            }:
-                await self.process_media_status(status)
-            if self.event_bus.subscriber_count(view="panel") > 0 and status.player_state in {
-                "PLAYING",
-                "PAUSED",
-            }:
-                self._notify_ui()
+            if self._needs_preload_sync:
+                self._needs_preload_sync = False
+                await self.sync_preloaded_next()
+            now = time.monotonic()
+            if now - self._last_heartbeat_at >= 1.0:
+                self._last_heartbeat_at = now
+                await self._heartbeat_tick()
 
     def start_loop(self) -> None:
         if self._loop_task is None or self._loop_task.done():

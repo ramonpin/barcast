@@ -88,6 +88,9 @@ def broadcast_connection_state(application: FastAPI, conn: ConnectionState) -> N
 
 def broadcast_ads_state(application: FastAPI) -> None:
     """Difunde cambios del pool/reglas de anuncios a `desktop` y `mobile`."""
+    player = getattr(application.state, "player", None)
+    if player is not None:
+        player.request_preload_sync()
     bus = application.state.event_bus
     if bus.subscriber_count() == 0:
         return
