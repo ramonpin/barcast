@@ -705,3 +705,66 @@ def test_mobile_playlist_editor_scale_sse_and_raw_guard(tmp_path: Path) -> None:
 
         assert client.post(f"/m/playlists/{pl.id}/items/clear").status_code == 200
         assert db.get_playlist_items(pl.id) == []
+
+
+async def test_library_subtabs_pagination_az_sorts_and_raw_invariant(tmp_path: Path) -> None:
+    from app.broadcast import broadcast_converter_state
+
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        _seed_scale_dataset(db, tmp_path)
+
+        page = client.get("/library")
+        assert page.status_code == 200
+        assert page.text.count("data-stage=") == 25
+        assert 'id="library-active-job-banner"' in page.text
+        assert 'id="library-raw-count"' in page.text
+        assert "Catálogo (cast/ + raw/)" in page.text
+        assert "Conversor FFmpeg" in page.text
+        assert "Subir archivo" in page.text
+        assert 'id="library-search"' in page.text
+        assert "Miniatura JPG" not in page.text
+
+        p2 = client.get(
+            "/library/list",
+            params={"filter": "videos_cast", "page": 2, "sort": "duration_desc"},
+        )
+        assert p2.status_code == 200
+        assert "Mostrando 26–50 de 300" in p2.text
+        assert 'id="library-search"' not in p2.text
+
+        enye = client.get("/library/list", params={"letter": "Ñ"})
+        assert enye.status_code == 200
+        assert "Ñandú Groove" in enye.text
+
+        raws = client.get("/library/list", params={"filter": "raw"})
+        assert raws.status_code == 200
+        assert raws.text.count("data-stage=") == 5
+        assert "Reproducir</button>" not in raws.text
+        assert "+ Cola" not in raws.text
+
+        bus = app.state.event_bus
+        sub = bus.subscribe("desktop", "library")
+        try:
+            broadcast_converter_state(app)
+            events: list[str] = []
+            while not sub.queue.empty():
+                events.append(sub.queue.get_nowait())
+            combined = "\n".join(events)
+            assert 'id="library-active-job-banner"' in combined
+            assert 'id="library-raw-count"' in combined
+            assert 'id="library-list-container"' in combined
+            assert combined.count("data-stage=") == 25
+        finally:
+            bus.unsubscribe(sub)
+
+        scan = client.post(
+            "/library/scan",
+            json={"search": "", "filter": "all", "letter": "", "sort": "title_asc", "page": 1},
+            headers={"Datastar-Request": "true"},
+        )
+        assert scan.status_code == 200
+        assert 'id="barcast-toast"' in scan.text
+        assert 'id="library-raw-count"' in scan.text
+        assert scan.text.count("data-stage=") <= 25

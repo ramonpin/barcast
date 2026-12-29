@@ -7,9 +7,15 @@ from typing import TYPE_CHECKING
 from app.chromecast import ConnectionState
 from app.database import ConversionJob
 from app.player import describe_ad_status
+from app.ui.catalog import DESKTOP_PAGE_SIZE
 from app.ui.desktop.converter_ui import build_converter_signals, render_converter_panel
 from app.ui.desktop.layout import render_topbar_cast_status
-from app.ui.desktop.library import render_library_stats, render_media_list
+from app.ui.desktop.library import (
+    render_active_job_banner,
+    render_library_stats,
+    render_media_list,
+    render_raw_tab_count,
+)
 from app.ui.desktop.player_bar import (
     build_player_signals,
     render_now_playing_card,
@@ -205,6 +211,7 @@ def broadcast_converter_state(application: FastAPI) -> None:
     counts = db.get_media_counts()
 
     if bus.subscriber_count(channel="desktop", view="library") > 0:
+        page_data = db.list_media_page(page=1, page_size=DESKTOP_PAGE_SIZE)
         bus.publish_signals(signals, channels={"desktop"}, views={"library"})
         bus.publish_elements(
             str(render_library_stats(counts, media_root)),
@@ -212,7 +219,17 @@ def broadcast_converter_state(application: FastAPI) -> None:
             views={"library"},
         )
         bus.publish_elements(
-            str(render_media_list(db.list_media())),
+            str(render_active_job_banner(active_job)),
+            channels={"desktop"},
+            views={"library"},
+        )
+        bus.publish_elements(
+            str(render_raw_tab_count(counts["raw_total"])),
+            channels={"desktop"},
+            views={"library"},
+        )
+        bus.publish_elements(
+            str(render_media_list(page_data)),
             channels={"desktop"},
             views={"library"},
         )

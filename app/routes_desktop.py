@@ -41,7 +41,13 @@ from app.ui.desktop.layout import (
     render_topbar_cast_status,
     resolve_ui_mode,
 )
-from app.ui.desktop.library import render_library_page, render_library_stats, render_media_list
+from app.ui.desktop.library import (
+    render_active_job_banner,
+    render_library_page,
+    render_library_stats,
+    render_media_list,
+    render_raw_tab_count,
+)
 from app.ui.desktop.player_bar import (
     build_player_signals,
     render_ad_picker_list,
@@ -88,6 +94,9 @@ def _get_converter(request: Request) -> ConverterService:
     return request.app.state.converter
 
 
+_LIBRARY_FILTERS = frozenset({"all", "videos_cast", "ads_cast", "raw"})
+
+
 def _converter_panel_events(request: Request) -> list[DatastarEvent]:
     db = _get_db(request)
     settings = db.get_settings()
@@ -95,10 +104,13 @@ def _converter_panel_events(request: Request) -> list[DatastarEvent]:
     jobs = db.list_conversion_jobs()
     active_job = db.get_active_conversion_job()
     counts = db.get_media_counts()
+    page_data = db.list_media_page(page=1, page_size=DESKTOP_PAGE_SIZE)
     return [
         SSE.patch_signals(build_converter_signals(active_job)),
         SSE.patch_elements(str(render_library_stats(counts, _media_root_for(settings)))),
-        SSE.patch_elements(str(render_media_list(db.list_media()))),
+        SSE.patch_elements(str(render_active_job_banner(active_job))),
+        SSE.patch_elements(str(render_raw_tab_count(counts["raw_total"]))),
+        SSE.patch_elements(str(render_media_list(page_data))),
         SSE.patch_elements(
             str(render_converter_panel(raw_items, jobs=jobs, active_job=active_job))
         ),
@@ -112,15 +124,24 @@ def _media_root_for(settings: dict[str, str]) -> str:
     return str(videos_cast.parent)
 
 
-def _filter_media(db: Database, *, search: str, active_filter: str) -> list[MediaFile]:
-    clean_search = search.strip() or None
-    if active_filter == "videos_cast":
-        return db.list_media(stage="cast", media_type="video", search=clean_search)
-    if active_filter == "ads_cast":
-        return db.list_media(stage="cast", media_type="ad", search=clean_search)
-    if active_filter == "raw":
-        return db.list_media(stage="raw", search=clean_search)
-    return db.list_media(search=clean_search)
+def _library_media_page(db: Database, query: CatalogQuery) -> MediaPage:
+    stage: str | None = None
+    media_type: str | None = None
+    if query.filter_val == "videos_cast":
+        stage, media_type = "cast", "video"
+    elif query.filter_val == "ads_cast":
+        stage, media_type = "cast", "ad"
+    elif query.filter_val == "raw":
+        stage = "raw"
+    return db.list_media_page(
+        stage=stage,
+        media_type=media_type,
+        search=query.search or None,
+        letter=query.letter or None,
+        sort=query.sort,
+        page=query.page,
+        page_size=DESKTOP_PAGE_SIZE,
+    )
 
 
 def _safe_next_path(raw_next: str) -> str:
@@ -141,26 +162,6 @@ def _validate_int_range(raw: str, *, low: int, high: int, label: str) -> int:
 
 def _validate_port(raw_port: str) -> int:
     return _validate_int_range(raw_port, low=1, high=65535, label="Puerto")
-
-
-def _extract_filter_signals(
-    request: Request,
-    signals: dict[str, object] | None,
-) -> tuple[str, str]:
-    raw_search = ""
-    raw_filter = "all"
-    if isinstance(signals, dict):
-        if signals.get("search") is not None:
-            raw_search = str(signals["search"])
-        if signals.get("filter") is not None:
-            raw_filter = str(signals["filter"])
-    else:
-        raw_search = request.query_params.get("search", "")
-        raw_filter = request.query_params.get("filter", "all")
-
-    if raw_filter not in {"all", "videos_cast", "ads_cast", "raw"}:
-        raw_filter = "all"
-    return raw_search, raw_filter
 
 
 def _player_and_queue_events(request: Request) -> list[DatastarEvent]:
@@ -827,8 +828,9 @@ def desktop_library(request: Request, uploaded: str = "") -> HTMLResponse:
     db = _get_db(request)
     settings = db.get_settings()
     upload_msg = f"Archivo subido correctamente: {uploaded}" if uploaded else ""
+    page_data = db.list_media_page(sort="title_asc", page=1, page_size=DESKTOP_PAGE_SIZE)
     signals_json, content = render_library_page(
-        items=db.list_media(),
+        page_data=page_data,
         raw_items=db.list_media(stage="raw"),
         counts=db.get_media_counts(),
         media_root=_media_root_for(settings),
@@ -1069,9 +1071,15 @@ def desktop_settings(request: Request, saved: str = "") -> HTMLResponse:
 @router.get("/library/list")
 def desktop_library_list(request: Request, signals: ReadSignals) -> DatastarResponse:
     db = _get_db(request)
-    search, active_filter = _extract_filter_signals(request, signals)
-    items = _filter_media(db, search=search, active_filter=active_filter)
-    return DatastarResponse(SSE.patch_elements(str(render_media_list(items))))
+    query = extract_catalog_query(
+        request,
+        _read_optional_dict(signals),
+        valid_filters=_LIBRARY_FILTERS,
+    )
+    page_data = _library_media_page(db, query)
+    return DatastarResponse(
+        SSE.patch_elements(str(render_media_list(page_data, active_letter=query.letter)))
+    )
 
 
 @router.post("/library/scan")
@@ -1080,22 +1088,30 @@ async def desktop_library_scan(request: Request, signals: ReadSignals) -> Datast
     await scan_all(db)
     settings = db.get_settings()
     counts = db.get_media_counts()
-    search, active_filter = _extract_filter_signals(request, signals)
-    items = _filter_media(db, search=search, active_filter=active_filter)
+    query = extract_catalog_query(
+        request,
+        _read_optional_dict(signals),
+        valid_filters=_LIBRARY_FILTERS,
+    )
+    page_data = _library_media_page(db, query)
     raw_items = db.list_media(stage="raw")
+    active_job = db.get_active_conversion_job()
     return DatastarResponse(
         [
             SSE.patch_elements(str(render_library_stats(counts, _media_root_for(settings)))),
-            SSE.patch_elements(str(render_media_list(items))),
+            SSE.patch_elements(str(render_active_job_banner(active_job))),
+            SSE.patch_elements(str(render_raw_tab_count(counts["raw_total"]))),
+            SSE.patch_elements(str(render_media_list(page_data, active_letter=query.letter))),
             SSE.patch_elements(
                 str(
                     render_converter_panel(
                         raw_items,
                         jobs=db.list_conversion_jobs(),
-                        active_job=db.get_active_conversion_job(),
+                        active_job=active_job,
                     )
                 )
             ),
+            SSE.patch_elements(str(render_toast("Biblioteca sincronizada"))),
         ]
     )
 

@@ -1311,3 +1311,65 @@ html[data-ui-mode="16_9_mouse"] .panel-grid {
   gap: 8px;
 }
 
+/* ------------------------------------------------------------------
+ * Biblioteca: sub-pestañas, banner de conversión activo y 4:3
+ * ------------------------------------------------------------------ */
+
+.subtabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+[data-ui-mode="4_3_touch"] .subtab-btn {
+  min-height: 48px;
+}
+
+.subtab-btn.is-active {
+  border-color: var(--accent-cyan);
+  background: var(--accent-cyan-bg);
+  color: var(--accent-cyan);
+}
+
+.subtab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.active-job-banner {
+  border-color: var(--accent-emerald);
+}
+
+[data-ui-mode="4_3_touch"] .media-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+
+[data-ui-mode="4_3_touch"] .media-codecs {
+  display: none;
+}
+
