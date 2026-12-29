@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import socket
 import time
@@ -13,7 +14,11 @@ from typing import Any, Protocol
 
 import pychromecast
 from pychromecast.controllers.media import MediaStatus, MediaStatusListener
+from pychromecast.controllers.receiver import CastStatus, CastStatusListener
+from pychromecast.error import PyChromecastError
 from pychromecast.socket_client import ConnectionStatus, ConnectionStatusListener
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True, frozen=True)
@@ -422,14 +427,19 @@ def _device_from_cast(cast: pychromecast.Chromecast) -> CastDeviceInfo:
     )
 
 
+def _has_active_media_session(cast: pychromecast.Chromecast) -> bool:
+    mc = cast.media_controller
+    return bool(mc.is_active and mc.status.media_session_id is not None)
+
+
 def _snapshot_from_pychromecast(
     status: MediaStatus,
     previous: MediaPlaybackStatus,
 ) -> MediaPlaybackStatus:
     meta = status.media_metadata if isinstance(status.media_metadata, dict) else {}
     title = meta.get("title") or previous.title
-    vol = previous.volume_level if status.volume_level is None else float(status.volume_level)
-    muted = previous.volume_muted if status.volume_muted is None else bool(status.volume_muted)
+    # El volumen real del dispositivo proviene de `CastStatus` (receiver_controller);
+    # `MediaStatus.volume_level` es el volumen del stream (suele reportar 1.0).
     return MediaPlaybackStatus(
         player_state=status.player_state or "IDLE",
         idle_reason=status.idle_reason,
@@ -438,9 +448,17 @@ def _snapshot_from_pychromecast(
         title=str(title) if title is not None else None,
         current_time=float(status.current_time or 0.0),
         duration=float(status.duration or 0.0),
-        volume_level=_clamp_volume(vol),
-        volume_muted=muted,
+        volume_level=previous.volume_level,
+        volume_muted=previous.volume_muted,
     )
+
+
+class _CastStatusListenerBridge(CastStatusListener):
+    def __init__(self, owner: PyChromecastController) -> None:
+        self._owner = owner
+
+    def new_cast_status(self, status: CastStatus) -> None:
+        self._owner.handle_cast_status(status)
 
 
 class _MediaListenerBridge(MediaStatusListener):
@@ -497,8 +515,7 @@ class PyChromecastController:
         else:
             fn()
 
-    def handle_media_status(self, status: MediaStatus) -> None:
-        self._status = _snapshot_from_pychromecast(status, self._status)
+    def _notify_media_listeners(self) -> None:
         snapshot = self._status
 
         def _notify() -> None:
@@ -506,16 +523,24 @@ class PyChromecastController:
                 cb(snapshot)
 
         self._dispatch(_notify)
+
+    def handle_cast_status(self, status: CastStatus) -> None:
+        if status.volume_level is None:
+            return
+        self._status = replace(
+            self._status,
+            volume_level=_clamp_volume(status.volume_level),
+            volume_muted=bool(status.volume_muted),
+        )
+        self._notify_media_listeners()
+
+    def handle_media_status(self, status: MediaStatus) -> None:
+        self._status = _snapshot_from_pychromecast(status, self._status)
+        self._notify_media_listeners()
 
     def handle_load_failed(self) -> None:
         self._status = replace(self._status, player_state="IDLE", idle_reason="ERROR")
-        snapshot = self._status
-
-        def _notify() -> None:
-            for cb in tuple(self._media_listeners):
-                cb(snapshot)
-
-        self._dispatch(_notify)
+        self._notify_media_listeners()
 
     def handle_connection_status(self, status_name: str) -> None:
         self._connection = replace(self._connection, status=str(status_name))
@@ -592,6 +617,16 @@ class PyChromecastController:
             self._browser = browser
             cast.media_controller.register_status_listener(_MediaListenerBridge(self))
             cast.socket_client.register_connection_listener(_ConnectionListenerBridge(self))
+            cast.socket_client.receiver_controller.register_status_listener(
+                _CastStatusListenerBridge(self)
+            )
+            cast_status = cast.socket_client.receiver_controller.status
+            if cast_status is not None and cast_status.volume_level is not None:
+                self._status = replace(
+                    self._status,
+                    volume_level=_clamp_volume(cast_status.volume_level),
+                    volume_muted=bool(cast_status.volume_muted),
+                )
             self._connection = ConnectionState(
                 status="CONNECTED",
                 device_name=info.name,
@@ -633,44 +668,84 @@ class PyChromecastController:
 
     async def pause(self) -> None:
         async with self._lock:
-            cast = self._require_cast()
-            await asyncio.to_thread(cast.media_controller.pause)
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return
+            try:
+                await asyncio.to_thread(cast.media_controller.pause)
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en pause(): %s", exc)
 
     async def play(self) -> None:
         async with self._lock:
-            cast = self._require_cast()
-            await asyncio.to_thread(cast.media_controller.play)
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return
+            try:
+                await asyncio.to_thread(cast.media_controller.play)
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en play(): %s", exc)
 
     async def stop(self) -> None:
         async with self._lock:
-            cast = self._require_cast()
-            await asyncio.to_thread(cast.media_controller.stop)
+            cast = self._cast
+            if cast is not None and _has_active_media_session(cast):
+                try:
+                    await asyncio.to_thread(cast.media_controller.stop)
+                except PyChromecastError as exc:
+                    logger.warning("Ignorando error en stop(): %s", exc)
+            self._status = replace(
+                self._status,
+                player_state="IDLE",
+                idle_reason="CANCELLED",
+                current_time=0.0,
+            )
+            self._notify_media_listeners()
 
     async def seek(self, position: float) -> None:
         async with self._lock:
-            cast = self._require_cast()
-            await asyncio.to_thread(cast.media_controller.seek, max(0.0, float(position)))
+            cast = self._cast
+            if cast is None or not _has_active_media_session(cast):
+                return
+            try:
+                await asyncio.to_thread(cast.media_controller.seek, max(0.0, float(position)))
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en seek(): %s", exc)
 
     async def set_volume(self, level: float) -> float:
         clamped = round(_clamp_volume(level), 2)
         async with self._lock:
-            cast = self._require_cast()
-            actual = await asyncio.to_thread(
-                cast.socket_client.receiver_controller.set_volume,
-                clamped,
-            )
+            cast = self._cast
+            if cast is None:
+                return self._status.volume_level
+            try:
+                actual = await asyncio.to_thread(
+                    cast.socket_client.receiver_controller.set_volume,
+                    clamped,
+                )
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en set_volume(): %s", exc)
+                return self._status.volume_level
             self._status = replace(self._status, volume_level=_clamp_volume(actual))
+            self._notify_media_listeners()
             return self._status.volume_level
 
     async def set_volume_muted(self, muted: bool) -> bool:
         flag = bool(muted)
         async with self._lock:
-            cast = self._require_cast()
-            await asyncio.to_thread(
-                cast.socket_client.receiver_controller.set_volume_muted,
-                flag,
-            )
+            cast = self._cast
+            if cast is None:
+                return self._status.volume_muted
+            try:
+                await asyncio.to_thread(
+                    cast.socket_client.receiver_controller.set_volume_muted,
+                    flag,
+                )
+            except PyChromecastError as exc:
+                logger.warning("Ignorando error en set_volume_muted(): %s", exc)
+                return self._status.volume_muted
             self._status = replace(self._status, volume_muted=flag)
+            self._notify_media_listeners()
             return flag
 
     def get_media_status(self) -> MediaPlaybackStatus:

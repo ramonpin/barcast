@@ -218,6 +218,7 @@ def render_mobile_player_page(
                     min="0",
                     max="100",
                     step="1",
+                    value=str(int(round(status.volume_level * 100))),
                     class_="m-slider",
                     aria_label="Volumen",
                     data_bind="volumePct",

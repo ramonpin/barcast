@@ -143,6 +143,7 @@ def render_now_playing_card(
                         min="0",
                         max="100",
                         step="1",
+                        value=str(int(round(status.volume_level * 100))),
                         class_="volume-slider",
                         aria_label="Volumen del Chromecast",
                         data_bind="volumePct",
