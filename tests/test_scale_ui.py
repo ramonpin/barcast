@@ -570,3 +570,138 @@ def test_queue_move_next_ad_picker_and_toasts_desktop_and_mobile(tmp_path: Path)
         assert 'id="barcast-toast"' in client.post(f"/player/inject-ad?ad_id={ads[1].id}").text
         assert 'id="mobile-toast"' in client.post(f"/m/queue/add/{videos[7].id}").text
         assert 'id="mobile-toast"' in client.post(f"/m/player/inject-ad?ad_id={ads[2].id}").text
+
+
+def test_desktop_playlist_editor_scale_sse_and_raw_guard(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        videos, _, raws = _seed_scale_dataset(db, tmp_path)
+        pl = db.create_playlist("Escala Desktop")
+
+        page = client.get(f"/playlists/{pl.id}")
+        assert page.status_code == 200
+        assert '<select name="media_id"' not in page.text
+        assert page.text.count("data-catalog-media-id=") == 25
+        assert "Raw Clip" not in page.text
+
+        assert client.post(f"/playlists/{pl.id}/items/add/{raws[0].id}").status_code == 403
+
+        added = client.post(
+            f"/playlists/{pl.id}/items/add/{videos[0].id}",
+            json={"plSearch": "Nocturno", "plLetter": "", "plSort": "title_asc", "plPage": 1},
+            headers={"Datastar-Request": "true"},
+        )
+        assert added.status_code == 200
+        assert '<span class="badge badge-ready">En lista</span>' in added.text
+        assert 'id="barcast-toast"' in added.text
+
+        hidden = client.get(
+            f"/playlists/{pl.id}/catalog",
+            params={"search": "Nocturno", "hide_added": "1"},
+        )
+        assert hidden.status_code == 200
+        assert "Ángel Nocturno" not in hidden.text
+
+        enye = client.get(f"/playlists/{pl.id}/catalog", params={"letter": "Ñ"})
+        assert enye.status_code == 200
+        assert "Ñandú Groove" in enye.text
+
+        sig_a = {"plSearch": "", "plLetter": "A", "plSort": "title_asc", "plPage": 1}
+        b1 = client.post(
+            f"/playlists/{pl.id}/items/bulk-add",
+            json=sig_a,
+            headers={"Datastar-Request": "true"},
+        )
+        assert b1.status_code == 200
+        assert "Añadidos" in b1.text
+        assert 1 < len(db.get_playlist_items(pl.id)) < 50
+
+        b2 = client.post(
+            f"/playlists/{pl.id}/items/bulk-add",
+            json=sig_a,
+            headers={"Datastar-Request": "true"},
+        )
+        assert b2.status_code == 200
+        assert "Todos ya estaban en la lista" in b2.text
+
+        b_all = client.post(f"/playlists/{pl.id}/items/bulk-add", params={"scope": "all"})
+        assert b_all.status_code == 200
+        items = db.get_playlist_items(pl.id)
+        assert len(items) == 300
+
+        items_p2 = client.get(f"/playlists/{pl.id}/items-list", params={"page": 2})
+        assert items_p2.status_code == 200
+        assert "Mostrando 26–50 de 300" in items_p2.text
+
+        last_id = items[-1].id
+        assert client.post(f"/playlists/{pl.id}/items/{last_id}/move-top").status_code == 200
+        assert db.get_playlist_items(pl.id)[0].id == last_id
+
+        # Dual Datastar SSE vs 303 redirect clásico
+        mv_sse = client.post(
+            f"/playlists/{pl.id}/items/{last_id}/move",
+            params={"direction": 1},
+            headers={"Datastar-Request": "true"},
+        )
+        assert mv_sse.status_code == 200
+        assert "text/event-stream" in mv_sse.headers["content-type"]
+
+        mv_303 = client.post(
+            f"/playlists/{pl.id}/items/{last_id}/move",
+            params={"direction": -1},
+            follow_redirects=False,
+        )
+        assert mv_303.status_code == 303
+
+        rm_sse = client.post(
+            f"/playlists/{pl.id}/items/{last_id}/remove",
+            headers={"Datastar-Request": "true"},
+        )
+        assert rm_sse.status_code == 200
+        assert "text/event-stream" in rm_sse.headers["content-type"]
+
+        cleared = client.post(f"/playlists/{pl.id}/items/clear")
+        assert cleared.status_code == 200
+        assert db.get_playlist_items(pl.id) == []
+
+
+def test_mobile_playlist_editor_scale_sse_and_raw_guard(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        videos, _, raws = _seed_scale_dataset(db, tmp_path)
+        pl = db.create_playlist("Escala Movil")
+
+        page = client.get(f"/m/playlists/{pl.id}")
+        assert page.status_code == 200
+        assert '<select name="media_id"' not in page.text
+        assert "osk.js" not in page.text
+        assert page.text.count("data-catalog-media-id=") == 20
+        assert "Raw Clip" not in page.text
+
+        assert client.post(f"/m/playlists/{pl.id}/items/add/{raws[0].id}").status_code == 403
+
+        added = client.post(
+            f"/m/playlists/{pl.id}/items/add/{videos[0].id}",
+            json={"mPlSearch": "Nocturno", "mPlLetter": "", "mPlSort": "title_asc", "mPlPage": 1},
+            headers={"Datastar-Request": "true"},
+        )
+        assert added.status_code == 200
+        assert '<span class="m-badge m-badge-ok">En lista</span>' in added.text
+        assert 'id="mobile-toast"' in added.text
+
+        assert client.post(f"/m/playlists/{pl.id}/items/bulk-add?scope=all").status_code == 200
+        items = db.get_playlist_items(pl.id)
+        assert len(items) == 300
+
+        items_p2 = client.get(f"/m/playlists/{pl.id}/items-list", params={"page": 2})
+        assert items_p2.status_code == 200
+        assert "Mostrando 21–40 de 300" in items_p2.text
+
+        last_id = items[-1].id
+        assert client.post(f"/m/playlists/{pl.id}/items/{last_id}/move-top").status_code == 200
+        assert db.get_playlist_items(pl.id)[0].id == last_id
+
+        assert client.post(f"/m/playlists/{pl.id}/items/clear").status_code == 200
+        assert db.get_playlist_items(pl.id) == []

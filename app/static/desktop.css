@@ -1277,3 +1277,37 @@ html[data-ui-mode="16_9_mouse"] .panel-grid {
   overflow-y: auto;
 }
 
+/* ------------------------------------------------------------------
+ * Editor de playlists escalable y plegables avanzados
+ * ------------------------------------------------------------------ */
+
+.advanced-fold {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  padding: 0 16px;
+}
+
+.advanced-fold[open] {
+  padding-bottom: 16px;
+}
+
+.advanced-fold-summary {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.bulk-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+

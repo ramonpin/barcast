@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import htpy as h
 from fastapi import Request
 
-from app.database import QueueItem
+from app.database import PlaylistItem, QueueItem
 
 DESKTOP_PAGE_SIZE = 25
 MOBILE_PAGE_SIZE = 20
@@ -81,6 +81,47 @@ class QueueWindow:
     remaining_count: int
     remaining_duration_sec: float
     total_duration_sec: float
+
+
+@dataclass(slots=True, frozen=True)
+class PlaylistItemsPage:
+    """Página de ítems de una playlist con totales y duración global."""
+
+    items: list[PlaylistItem]
+    total_all: int
+    total_filtered: int
+    total_duration_sec: float
+    page: int
+    page_size: int
+    total_pages: int
+
+
+def paginate_playlist_items(
+    items: list[PlaylistItem],
+    *,
+    search: str = "",
+    page: int = 1,
+    page_size: int = DESKTOP_PAGE_SIZE,
+) -> PlaylistItemsPage:
+    """Filtra por título y pagina una lista de `PlaylistItem`."""
+    total_all = len(items)
+    total_duration_sec = sum(float(it.media.duration_sec or 0.0) for it in items)
+    needle = search.strip().lower()
+    filtered = [it for it in items if needle in it.media.title.lower()] if needle else items
+    safe_page_size = max(1, page_size)
+    total_filtered = len(filtered)
+    total_pages = max(1, (total_filtered + safe_page_size - 1) // safe_page_size)
+    safe_page = max(1, min(page, total_pages))
+    offset = (safe_page - 1) * safe_page_size
+    return PlaylistItemsPage(
+        items=filtered[offset : offset + safe_page_size],
+        total_all=total_all,
+        total_filtered=total_filtered,
+        total_duration_sec=total_duration_sec,
+        page=safe_page,
+        page_size=safe_page_size,
+        total_pages=total_pages,
+    )
 
 
 def _read_raw_value(

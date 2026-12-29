@@ -11,7 +11,7 @@ from datastar_py.fastapi import DatastarResponse, ReadSignals
 from datastar_py.fastapi import ServerSentEventGenerator as SSE
 from datastar_py.sse import DatastarEvent
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.broadcast import (
     broadcast_ads_state,
@@ -20,14 +20,17 @@ from app.broadcast import (
 )
 from app.chromecast import ChromecastBackend, build_mobile_url
 from app.converter import ConverterService, save_upload_streaming
-from app.database import Database, MediaFile
+from app.database import Database, MediaFile, MediaPage
 from app.events import EventBus
 from app.player import PlayerEngine, describe_ad_status, parse_hhmm
 from app.scanner import ensure_media_directories, scan_all
 from app.ui.catalog import (
     DESKTOP_PAGE_SIZE,
     QUEUE_DEFAULT_WINDOW,
+    CatalogQuery,
+    PlaylistItemsPage,
     extract_catalog_query,
+    paginate_playlist_items,
     render_toast,
 )
 from app.ui.desktop.converter_ui import build_converter_signals, render_converter_panel
@@ -47,7 +50,12 @@ from app.ui.desktop.player_bar import (
     render_player_bar_page,
     render_queue_panel,
 )
-from app.ui.desktop.playlists import render_playlist_editor_page, render_playlists_page
+from app.ui.desktop.playlists import (
+    render_playlist_catalog_panel,
+    render_playlist_editor_page,
+    render_playlist_items_panel,
+    render_playlists_page,
+)
 from app.ui.desktop.settings_ui import (
     render_ads_page,
     render_ads_pool,
@@ -435,23 +443,181 @@ def create_playlist(
     return RedirectResponse(url=f"/playlists/{playlist.id}", status_code=303)
 
 
+def _is_datastar_request(request: Request) -> bool:
+    return request.headers.get("datastar-request") == "true"
+
+
+def _read_optional_dict(signals: object) -> dict[str, object] | None:
+    return signals if isinstance(signals, dict) else None
+
+
+def _playlist_catalog_data(
+    db: Database,
+    playlist_id: int,
+    query: CatalogQuery,
+) -> tuple[MediaPage, set[int], int]:
+    playlist_media_ids = db.get_playlist_media_ids(playlist_id)
+    total_cast_videos = db.get_media_counts()["videos_cast"]
+    exclude_ids = playlist_media_ids if query.hide_added else None
+    page_data = db.list_media_page(
+        stage="cast",
+        media_type="video",
+        search=query.search or None,
+        letter=query.letter or None,
+        exclude_ids=exclude_ids,
+        sort=query.sort,
+        page=query.page,
+        page_size=DESKTOP_PAGE_SIZE,
+    )
+    return page_data, playlist_media_ids, total_cast_videos
+
+
+def _playlist_items_data(
+    db: Database,
+    playlist_id: int,
+    request: Request,
+    signals: dict[str, object] | None,
+) -> PlaylistItemsPage:
+    query = extract_catalog_query(
+        request,
+        signals,
+        search_key="plItemsSearch",
+        page_key="plItemsPage",
+    )
+    return paginate_playlist_items(
+        db.get_playlist_items(playlist_id),
+        search=query.search,
+        page=query.page,
+        page_size=DESKTOP_PAGE_SIZE,
+    )
+
+
+def _playlist_sse_events(
+    request: Request,
+    playlist_id: int,
+    signals: dict[str, object] | None,
+    *,
+    include_catalog: bool = True,
+    toast_msg: str | None = None,
+    toast_kind: str = "success",
+) -> list[DatastarEvent]:
+    db = _get_db(request)
+    items_page = _playlist_items_data(db, playlist_id, request, signals)
+    events: list[DatastarEvent] = [
+        SSE.patch_elements(str(render_playlist_items_panel(playlist_id, items_page)))
+    ]
+    if include_catalog:
+        cat_query = extract_catalog_query(
+            request,
+            signals,
+            search_key="plSearch",
+            letter_key="plLetter",
+            sort_key="plSort",
+            page_key="plPage",
+            hide_added_key="plHideAdded",
+        )
+        page_data, media_ids, total_cast = _playlist_catalog_data(db, playlist_id, cat_query)
+        events.append(
+            SSE.patch_elements(
+                str(
+                    render_playlist_catalog_panel(
+                        playlist_id,
+                        page_data,
+                        media_ids,
+                        active_letter=cat_query.letter,
+                        total_cast_videos=total_cast,
+                    )
+                )
+            )
+        )
+    if toast_msg:
+        events.append(SSE.patch_elements(str(render_toast(toast_msg, kind=toast_kind))))
+    return events
+
+
+def _require_cast_video_for_playlist(db: Database, playlist_id: int, media_id: int) -> MediaFile:
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    media = db.get_media_by_id(media_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="Medio no encontrado")
+    if media.stage != "cast":
+        raise HTTPException(status_code=403, detail="No se pueden añadir archivos raw/ a playlists")
+    return media
+
+
 @router.get("/playlists/{playlist_id}", response_class=HTMLResponse)
 def desktop_playlist_editor(request: Request, playlist_id: int, saved: str = "") -> HTMLResponse:
     db = _get_db(request)
     playlist = db.get_playlist(playlist_id)
     if playlist is None:
         raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    items_page = paginate_playlist_items(
+        db.get_playlist_items(playlist_id), page_size=DESKTOP_PAGE_SIZE
+    )
+    init_query = CatalogQuery(search="", filter_val="all", letter="", sort="title_asc", page=1)
+    catalog_page, playlist_media_ids, total_cast = _playlist_catalog_data(
+        db, playlist_id, init_query
+    )
+    signals_json, content = render_playlist_editor_page(
+        playlist=playlist,
+        items_page=items_page,
+        catalog_page=catalog_page,
+        playlist_media_ids=playlist_media_ids,
+        total_cast_videos=total_cast,
+        saved=saved == "1",
+    )
     return _render_shell_response(
         request,
         title=f"Playlist: {playlist.name}",
         active_tab="playlists",
         current_path=f"/playlists/{playlist_id}",
-        content=render_playlist_editor_page(
-            playlist=playlist,
-            items=db.get_playlist_items(playlist_id),
-            cast_videos=db.list_media(stage="cast", media_type="video"),
-            saved=saved == "1",
-        ),
+        content=content,
+        body_signals=signals_json,
+    )
+
+
+@router.get("/playlists/{playlist_id}/catalog")
+def desktop_playlist_catalog(
+    request: Request,
+    playlist_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
+    db = _get_db(request)
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    query = extract_catalog_query(
+        request,
+        _read_optional_dict(signals),
+        search_key="plSearch",
+        letter_key="plLetter",
+        sort_key="plSort",
+        page_key="plPage",
+        hide_added_key="plHideAdded",
+    )
+    page_data, media_ids, total_cast = _playlist_catalog_data(db, playlist_id, query)
+    html = render_playlist_catalog_panel(
+        playlist_id,
+        page_data,
+        media_ids,
+        active_letter=query.letter,
+        total_cast_videos=total_cast,
+    )
+    return DatastarResponse(SSE.patch_elements(str(html)))
+
+
+@router.get("/playlists/{playlist_id}/items-list")
+def desktop_playlist_items_list(
+    request: Request,
+    playlist_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
+    db = _get_db(request)
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    items_page = _playlist_items_data(db, playlist_id, request, _read_optional_dict(signals))
+    return DatastarResponse(
+        SSE.patch_elements(str(render_playlist_items_panel(playlist_id, items_page)))
     )
 
 
@@ -489,22 +655,133 @@ def add_playlist_item(
     request: Request,
     playlist_id: int,
     media_id: int = Form(...),
-) -> RedirectResponse:
+) -> Response:
     db = _get_db(request)
-    if db.get_playlist(playlist_id) is None:
-        raise HTTPException(status_code=404, detail="Playlist no encontrada")
-    media = db.get_media_by_id(media_id)
-    if media is None:
-        raise HTTPException(status_code=404, detail="Medio no encontrado")
-    if media.stage != "cast":
-        raise HTTPException(status_code=403, detail="No se pueden añadir archivos raw/ a playlists")
+    media = _require_cast_video_for_playlist(db, playlist_id, media_id)
     db.add_playlist_item(playlist_id, media.id)
+    if _is_datastar_request(request):
+        return DatastarResponse(
+            _playlist_sse_events(request, playlist_id, None, toast_msg=f"Añadido: {media.title}")
+        )
     return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
 
 
+@router.post("/playlists/{playlist_id}/items/add/{media_id}")
+def add_playlist_item_sse(
+    request: Request,
+    playlist_id: int,
+    media_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
+    db = _get_db(request)
+    media = _require_cast_video_for_playlist(db, playlist_id, media_id)
+    db.add_playlist_item(playlist_id, media.id)
+    return DatastarResponse(
+        _playlist_sse_events(
+            request,
+            playlist_id,
+            _read_optional_dict(signals),
+            toast_msg=f"Añadido: {media.title}",
+        )
+    )
+
+
+@router.post("/playlists/{playlist_id}/items/bulk-add")
+def bulk_add_playlist_items(
+    request: Request,
+    playlist_id: int,
+    signals: ReadSignals,
+    scope: str = "filtered",
+) -> DatastarResponse:
+    db = _get_db(request)
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    sig_dict = _read_optional_dict(signals)
+    query = extract_catalog_query(
+        request,
+        sig_dict,
+        search_key="plSearch",
+        letter_key="plLetter",
+        sort_key="plSort",
+        page_key="plPage",
+        hide_added_key="plHideAdded",
+    )
+    if scope == "all":
+        media_ids = db.list_media_ids(stage="cast", media_type="video", sort=query.sort)
+    else:
+        media_ids = db.list_media_ids(
+            stage="cast",
+            media_type="video",
+            search=query.search or None,
+            letter=query.letter or None,
+            sort=query.sort,
+        )
+    added = db.add_playlist_items_bulk(playlist_id, media_ids, skip_duplicates=True)
+    msg = f"Añadidos {added} vídeos" if added > 0 else "Todos ya estaban en la lista"
+    kind = "success" if added > 0 else "info"
+    return DatastarResponse(
+        _playlist_sse_events(request, playlist_id, sig_dict, toast_msg=msg, toast_kind=kind)
+    )
+
+
+@router.post("/playlists/{playlist_id}/items/clear")
+def clear_playlist_items(
+    request: Request,
+    playlist_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
+    db = _get_db(request)
+    if db.get_playlist(playlist_id) is None:
+        raise HTTPException(status_code=404, detail="Playlist no encontrada")
+    db.clear_playlist_items(playlist_id)
+    return DatastarResponse(
+        _playlist_sse_events(
+            request,
+            playlist_id,
+            _read_optional_dict(signals),
+            toast_msg="Playlist vaciada",
+            toast_kind="info",
+        )
+    )
+
+
+@router.post("/playlists/{playlist_id}/items/{item_id}/move-top")
+def move_playlist_item_top(
+    request: Request,
+    playlist_id: int,
+    item_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
+    _get_db(request).move_playlist_item_to_top(playlist_id, item_id)
+    return DatastarResponse(
+        _playlist_sse_events(
+            request,
+            playlist_id,
+            _read_optional_dict(signals),
+            include_catalog=False,
+            toast_msg="Movido al principio",
+        )
+    )
+
+
 @router.post("/playlists/{playlist_id}/items/{item_id}/remove")
-def remove_playlist_item(request: Request, playlist_id: int, item_id: int) -> RedirectResponse:
+def remove_playlist_item(
+    request: Request,
+    playlist_id: int,
+    item_id: int,
+    signals: ReadSignals,
+) -> Response:
     _get_db(request).remove_playlist_item(playlist_id, item_id)
+    if _is_datastar_request(request):
+        return DatastarResponse(
+            _playlist_sse_events(
+                request,
+                playlist_id,
+                _read_optional_dict(signals),
+                toast_msg="Vídeo quitado de la playlist",
+                toast_kind="info",
+            )
+        )
     return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
 
 
@@ -513,9 +790,19 @@ def move_playlist_item(
     request: Request,
     playlist_id: int,
     item_id: int,
+    signals: ReadSignals,
     direction: int = 0,
-) -> RedirectResponse:
+) -> Response:
     _get_db(request).move_playlist_item(playlist_id, item_id, direction)
+    if _is_datastar_request(request):
+        return DatastarResponse(
+            _playlist_sse_events(
+                request,
+                playlist_id,
+                _read_optional_dict(signals),
+                include_catalog=False,
+            )
+        )
     return RedirectResponse(url=f"/playlists/{playlist_id}", status_code=303)
 
 
