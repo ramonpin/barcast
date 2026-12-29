@@ -1,7 +1,7 @@
 # Recetas estándar de desarrollo para BarCast
 
-# Verificación completa (lint, tipos y tests)
-check: lint typecheck test
+# Verificación completa (lint, tipos, complejidad y tests)
+check: lint typecheck complexity test
 
 # Verificación de tipos con ty
 typecheck:
@@ -11,6 +11,10 @@ typecheck:
 lint:
     uv run ruff check .
 
+# Verificación de complejidad cognitiva con complexipy
+complexity:
+    uv run complexipy --sort desc --failed app tests
+
 # Formateo de código Python y Markdown
 fmt:
     uv run ruff format .
@@ -18,7 +22,7 @@ fmt:
 
 # Formateo de documentación Markdown con deno
 fmt-md:
-    deno fmt design/
+    deno fmt design/ plan-implementación.md
 
 # Ejecución de pruebas con pytest
 test:

@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+barcast.db
+barcast.db-wal
+barcast.db-shm
+media/

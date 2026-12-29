@@ -17,9 +17,9 @@ los bocetos visuales de `design/ui/pc/` y `design/ui/movil/`.
 ## 1. Principios y Decisiones Acordadas
 
 1. **Cada fase genera una versión verificable:** Al terminar cada fase el
-   proyecto arranca con `just run`, pasa `just check` (`ruff check`, `ty check`
-   y `pytest`), no deja botones rotos ni código muerto y cuenta con criterios de
-   verificación automatizados y manuales.
+   proyecto arranca con `just run`, pasa `just check` (`ruff check`, `ty check`,
+   `complexipy` y `pytest`), no deja botones rotos ni código muerto y cuenta con
+   criterios de verificación automatizados y manuales.
 2. **Abstracción de Chromecast con modo simulado (`BARCAST_MOCK_CAST=1`):** Se
    definirá una interfaz común (`ChromecastBackend` como `typing.Protocol`) con
    dos implementaciones:
@@ -30,13 +30,15 @@ los bocetos visuales de `design/ui/pc/` y `design/ui/movil/`.
      `IDLE`/`FINISHED`/`CANCELLED`/`ERROR`, `media_session_id`, volumen y
      anuncios en cualquier máquina y en CI sin hardware físico.
 3. **Pruebas de integración HTTP, Range y SSE en `just check`:** En la Fase 1 se
-   añadirán `httpx` (requerido por `fastapi.testclient.TestClient`) y
+   añadirán `httpx2` (requerido por `fastapi.testclient.TestClient`) y
    `pytest-asyncio` al grupo `dev` de `pyproject.toml`.
 4. **Calidad y herramientas obligatorias en todas las fases:**
    - Gestión de entorno y dependencias con `uv`.
    - Linting y formato Python con `uv run ruff check .` y `uv run ruff format .`
      (target `py311`, longitud de línea 100).
    - Verificación estática de tipos con `uv run ty check`.
+   - Verificación de complejidad cognitiva con
+     `uv run complexipy --sort desc --failed app tests`.
    - Formateo de archivos Markdown con `deno fmt`.
    - **Invariante de dominio:** ningún archivo en `stage = 'raw'` puede
      reproducirse, añadirse a playlists/cola ni servirse por
@@ -81,8 +83,8 @@ utilizar el teclado en pantalla (OSK) en los buscadores.
 ### Entregables y Archivos
 
 1. **Tooling y dependencias de desarrollo (`pyproject.toml`, `justfile`):**
-   - Añadir `httpx` y `pytest-asyncio` en `[dependency-groups].dev` y configurar
-     `asyncio_mode = "auto"` en `[tool.pytest.ini_options]`.
+   - Añadir `httpx2` y `pytest-asyncio` en `[dependency-groups].dev` y
+     configurar `asyncio_mode = "auto"` en `[tool.pytest.ini_options]`.
    - Actualizar la receta `fmt-md` en `justfile` para formatear también los
      archivos `.md` de raíz (como `plan-implementación.md`) además de `design/`.
 2. **Capa de persistencia (`app/database.py`):**
