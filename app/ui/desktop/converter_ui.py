@@ -8,9 +8,12 @@ from typing import Any
 import htpy as h
 
 from app.database import ConversionJob, MediaFile
+from app.scanner import is_image_file
 
 
-def _raw_action_label(status: str) -> str:
+def _raw_action_label(status: str, *, is_image: bool = False) -> str:
+    if is_image and status == "needs_conversion":
+        return "Imagen → MP4"
     return {
         "ready_to_move": "Mover directo",
         "needs_remux": "Remux rápido",
@@ -98,22 +101,56 @@ def _render_active_job_card(active_job: ConversionJob | None) -> h.Node:
     ]
 
 
-def _render_raw_row(item: MediaFile) -> h.Element:
+def _render_duration_stepper(item: MediaFile) -> h.Element:
+    secs = int(round(item.duration_sec)) if item.duration_sec and item.duration_sec > 0 else 10
+    return h.div(class_="duration-stepper")[
+        h.button(
+            type="button",
+            class_="icon-btn",
+            aria_label="Restar 5 segundos",
+            **{"data-on:click": f"@post('/converter/media/{item.id}/duration?delta=-5')"},
+        )["−5s"],
+        h.span(class_="duration-stepper-val")[f"{secs}s"],
+        h.button(
+            type="button",
+            class_="icon-btn",
+            aria_label="Sumar 5 segundos",
+            **{"data-on:click": f"@post('/converter/media/{item.id}/duration?delta=5')"},
+        )["+5s"],
+    ]
+
+
+def _raw_row_display(item: MediaFile, *, is_img: bool) -> tuple[str, str, list[h.Node]]:
+    if is_img:
+        dur = (
+            f"{int(round(item.duration_sec))}s"
+            if item.duration_sec is not None and item.duration_sec > 0
+            else "—"
+        )
+        return dur, "IMAGEN · ANUNCIO · EN BRUTO", [h.span["Imagen estática"]]
     dur = (
         f"{int(item.duration_sec // 60):02d}:{int(item.duration_sec % 60):02d}"
         if item.duration_sec is not None
         else "—"
     )
+    type_lbl = "ANUNCIO · EN BRUTO" if item.media_type == "ad" else "VÍDEO · EN BRUTO"
+    return dur, type_lbl, [h.span[item.video_codec or "—"], h.span[item.audio_codec or "sin audio"]]
+
+
+def _render_raw_row(item: MediaFile) -> h.Element:
+    is_img = is_image_file(Path(item.filepath))
+    dur, type_lbl, meta_tail = _raw_row_display(item, is_img=is_img)
     res = f"{item.width}x{item.height}" if item.width and item.height else "Res. desc."
     badge_cls = "badge badge-error" if item.format_status == "error" else "badge badge-convert"
-    type_lbl = "ANUNCIO · EN BRUTO" if item.media_type == "ad" else "VÍDEO · EN BRUTO"
+    can_act = item.format_status not in {"error", "converting"}
+    stepper: h.Node = _render_duration_stepper(item) if (is_img and can_act) else None
     process_btn: h.Node = (
         h.button(
             type="button",
             class_="btn btn-amber",
             **{"data-on:click": f"@post('/converter/process/{item.id}')"},
         )["Procesar"]
-        if item.format_status not in {"error", "converting"}
+        if can_act
         else None
     )
     # Invariante: ningún archivo raw/ muestra + Cola ni Reproducir
@@ -122,14 +159,14 @@ def _render_raw_row(item: MediaFile) -> h.Element:
             h.span(class_="media-title")[item.title],
             h.div(class_="media-meta")[
                 h.span(class_="badge badge-raw")[type_lbl],
-                h.span[item.video_codec or "—"],
-                h.span[item.audio_codec or "sin audio"],
+                *meta_tail,
             ],
         ],
         h.span(class_="media-duration")[dur],
         h.span(class_="media-codecs")[res],
         h.div(class_="media-status-col")[
-            h.span(class_=badge_cls)[_raw_action_label(item.format_status)],
+            h.span(class_=badge_cls)[_raw_action_label(item.format_status, is_image=is_img)],
+            stepper,
             process_btn,
         ],
     ]

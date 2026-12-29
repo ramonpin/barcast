@@ -16,24 +16,60 @@ from fastapi import UploadFile
 
 from app.database import ConversionJob, Database, MediaFile, utc_now_iso
 from app.mp4_inspect import generate_thumbnail, has_faststart
-from app.scanner import VIDEO_EXTENSIONS, ensure_media_directories, probe_media
+from app.scanner import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    ensure_media_directories,
+    is_image_file,
+    probe_media,
+)
 
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # 1 GB
 UPLOAD_CHUNK_SIZE = 256 * 1024
+MIN_IMAGE_DURATION_SEC = 1
+MAX_IMAGE_DURATION_SEC = 300
+DEFAULT_IMAGE_DURATION_SEC = 10
 _SAFE_STEM_RE = re.compile(r"[^\w\-. ()]+")
 
 
-def sanitize_filename(filename: str) -> str:
-    """Sanea el nombre de un archivo subido validando extensión de vídeo."""
+def parse_image_duration(
+    raw: str | None,
+    default: int = DEFAULT_IMAGE_DURATION_SEC,
+) -> int:
+    """Parsea una duración de imagen tolerante acotada a `[1, 300]` segundos."""
+    return _parse_int(raw, default, low=MIN_IMAGE_DURATION_SEC, high=MAX_IMAGE_DURATION_SEC)
+
+
+def validate_optional_image_duration(raw: str | None) -> int | None:
+    """Valida una duración opcional en formulario (`None` si está vacío)."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError("La duración de la imagen debe ser un número entero") from exc
+    if not (MIN_IMAGE_DURATION_SEC <= value <= MAX_IMAGE_DURATION_SEC):
+        raise ValueError(
+            f"La duración de la imagen debe estar entre {MIN_IMAGE_DURATION_SEC} "
+            f"y {MAX_IMAGE_DURATION_SEC} segundos"
+        )
+    return value
+
+
+def sanitize_filename(filename: str, *, allow_images: bool = False) -> str:
+    """Sanea el nombre de un archivo subido validando extensión soportada."""
     base = Path(filename.replace("\\", "/")).name.strip()
     if not base or base in {".", ".."} or base.startswith("."):
         raise ValueError("Nombre de archivo inválido")
     ext = Path(base).suffix.lower()
-    if ext not in VIDEO_EXTENSIONS:
+    if ext in IMAGE_EXTENSIONS and not allow_images:
+        raise ValueError("Las imágenes estáticas solo se admiten como anuncios")
+    allowed = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS if allow_images else VIDEO_EXTENSIONS
+    if ext not in allowed:
         raise ValueError(f"Extensión no soportada: {ext or '(sin extensión)'}")
     stem = _SAFE_STEM_RE.sub("_", Path(base).stem).strip(" ._")
     if not stem:
-        stem = "video"
+        stem = "anuncio" if ext in IMAGE_EXTENSIONS else "video"
     return f"{stem}{ext}"
 
 
@@ -57,9 +93,10 @@ async def save_upload_streaming(
     *,
     target_dir: Path,
     max_bytes: int = MAX_UPLOAD_BYTES,
+    allow_images: bool = False,
 ) -> Path:
     """Guarda un archivo subido en streaming por chunks y lo renombra atómicamente."""
-    clean_name = sanitize_filename(upload_file.filename or "")
+    clean_name = sanitize_filename(upload_file.filename or "", allow_images=allow_images)
     target_dir.mkdir(parents=True, exist_ok=True)
     final_path = deduplicate_path(target_dir, clean_name)
     tmp_path = final_path.with_name(f"{final_path.name}.upload.tmp")
@@ -174,6 +211,81 @@ def build_convert_command(
     return cmd
 
 
+def build_image_convert_command(
+    source: Path,
+    tmp_target: Path,
+    settings: Mapping[str, str],
+    *,
+    duration_sec: float | None = None,
+) -> list[str]:
+    """Comando FFmpeg para convertir una imagen estática en MP4 16:9 con fondo blur."""
+    max_height = _parse_int(settings.get("converter_max_height"), 1080, low=120, high=2160)
+    out_h = max(2, (max_height // 2) * 2)
+    out_w = max(2, int(round((out_h * 16.0 / 9.0) / 2.0)) * 2)
+    crf = _parse_int(settings.get("converter_crf"), 23, low=16, high=35)
+    audio_bitrate = settings.get("converter_audio_bitrate", "192k").strip() or "192k"
+    threads = _parse_int(settings.get("converter_threads"), 0, low=0, high=64)
+    if duration_sec is not None and duration_sec > 0:
+        dur = max(float(MIN_IMAGE_DURATION_SEC), min(float(MAX_IMAGE_DURATION_SEC), duration_sec))
+    else:
+        dur = float(parse_image_duration(settings.get("ads_image_duration_sec")))
+
+    filter_complex = (
+        f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+        f"crop={out_w}:{out_h},format=rgb24,gblur=sigma=20,setsar=1[bg];"
+        f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+        f"format=rgba,setsar=1[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+        "loop=loop=-1:size=1:start=0,fps=25,format=yuv420p[outv]"
+    )
+    cmd = [
+        *_low_priority_prefix(),
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=44100",
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[outv]",
+        "-map",
+        "1:a",
+        "-t",
+        f"{dur:.2f}",
+        "-c:v",
+        "libx264",
+        "-tune",
+        "stillimage",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        str(crf),
+        "-c:a",
+        "aac",
+        "-b:a",
+        audio_bitrate,
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+    ]
+    if threads > 0:
+        cmd.extend(["-threads", str(threads)])
+    cmd.extend(["-progress", "pipe:1", "-nostats", str(tmp_target)])
+    return cmd
+
+
 @dataclass(slots=True, frozen=True)
 class ProgressSnapshot:
     """Instantánea de progreso parseada desde `-progress pipe:1`."""
@@ -264,10 +376,12 @@ class ConverterService:
         *,
         on_progress: Callable[[ConversionJob], None] | None = None,
         on_jobs_change: Callable[[], None] | None = None,
+        on_media_promoted: Callable[[MediaFile], None] | None = None,
     ) -> None:
         self.db = db
         self._on_progress = on_progress
         self._on_jobs_change = on_jobs_change
+        self._on_media_promoted = on_media_promoted
         self._wake_event = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
         self._active_job_id: int | None = None
@@ -281,6 +395,58 @@ class ConverterService:
     def _emit_progress(self, job: ConversionJob) -> None:
         if self._on_progress is not None:
             self._on_progress(job)
+
+    def _emit_media_promoted(self, media: MediaFile) -> None:
+        if self._on_media_promoted is not None:
+            self._on_media_promoted(media)
+
+    def update_raw_image_duration(
+        self,
+        media_id: int,
+        *,
+        seconds: int | None = None,
+        delta: int | None = None,
+    ) -> MediaFile:
+        """Actualiza la duración objetivo de un anuncio de imagen en `raw/`."""
+        media = self.db.get_media_by_id(media_id)
+        if media is None:
+            raise LookupError("Medio no encontrado")
+        if (
+            media.stage != "raw"
+            or media.media_type != "ad"
+            or not is_image_file(Path(media.filepath))
+        ):
+            raise PermissionError(
+                "Solo se puede ajustar la duración de imágenes de anuncio en raw/"
+            )
+        if media.format_status == "converting":
+            raise ValueError("No se puede cambiar la duración mientras se está convirtiendo")
+
+        if seconds is not None:
+            if not (MIN_IMAGE_DURATION_SEC <= seconds <= MAX_IMAGE_DURATION_SEC):
+                raise ValueError(
+                    f"La duración debe estar entre {MIN_IMAGE_DURATION_SEC} "
+                    f"y {MAX_IMAGE_DURATION_SEC} segundos"
+                )
+            new_duration = seconds
+        elif delta is not None:
+            default_dur = parse_image_duration(self.db.get_setting("ads_image_duration_sec", "10"))
+            base = (
+                int(round(media.duration_sec))
+                if media.duration_sec is not None and media.duration_sec > 0
+                else default_dur
+            )
+            new_duration = max(
+                MIN_IMAGE_DURATION_SEC,
+                min(MAX_IMAGE_DURATION_SEC, base + delta),
+            )
+        else:
+            raise ValueError("Debes indicar seconds o delta")
+
+        updated = self.db.update_media_duration(media.id, float(new_duration))
+        assert updated is not None
+        self._emit_jobs_change()
+        return updated
 
     def enqueue_media(self, media_id: int) -> ConversionJob:
         media = self.db.get_media_by_id(media_id)
@@ -415,7 +581,7 @@ class ConverterService:
             probe.duration_sec if probe else media.duration_sec,
         )
 
-        self.db.promote_media_to_cast(
+        promoted = self.db.promote_media_to_cast(
             media.id,
             new_filepath=str(resolved_target),
             file_size=stat.st_size,
@@ -442,6 +608,7 @@ class ConverterService:
             finished_at=utc_now_iso(),
         )
         assert done is not None
+        self._emit_media_promoted(promoted)
         return done
 
     async def _finalize_failure(
@@ -501,12 +668,22 @@ class ConverterService:
                 error_msg="Error al mover el archivo a cast/",
             )
 
-        cmd = (
-            build_remux_command(source, tmp_target)
-            if running.action == "remux"
-            else build_convert_command(source, tmp_target, settings)
-        )
-        rc = await self._run_ffmpeg_job(running, cmd, media.duration_sec)
+        if running.action == "remux":
+            cmd = build_remux_command(source, tmp_target)
+            target_duration = media.duration_sec
+        elif is_image_file(source):
+            target_duration = (
+                media.duration_sec
+                if (media.duration_sec and media.duration_sec > 0)
+                else float(parse_image_duration(settings.get("ads_image_duration_sec")))
+            )
+            cmd = build_image_convert_command(
+                source, tmp_target, settings, duration_sec=target_duration
+            )
+        else:
+            cmd = build_convert_command(source, tmp_target, settings)
+            target_duration = media.duration_sec
+        rc = await self._run_ffmpeg_job(running, cmd, target_duration)
         cancelled = running.id in self._cancelled_job_ids
         if rc == 0 and not cancelled:
             return await self._finalize_success(

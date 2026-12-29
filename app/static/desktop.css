@@ -1397,3 +1397,16 @@ html[data-ui-mode="16_9_mouse"] .panel-grid {
   padding-right: 4px;
 }
 
+.duration-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.duration-stepper-val {
+  min-width: 38px;
+  text-align: center;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+

@@ -9,6 +9,7 @@ from pathlib import Path
 import htpy as h
 
 from app.database import ConversionJob, MediaFile, MediaPage
+from app.scanner import is_image_file
 from app.ui.catalog import SORT_OPTIONS, render_az_bar, render_pagination_bar
 from app.ui.desktop.converter_ui import build_converter_signals, render_converter_panel
 
@@ -130,11 +131,20 @@ def render_raw_tab_count(raw_total: int) -> h.Element:
     return h.span(id="library-raw-count", class_="subtab-count")[str(raw_total)]
 
 
+def _media_row_labels(item: MediaFile) -> tuple[str, str, str]:
+    is_raw_image = item.stage == "raw" and is_image_file(Path(item.filepath))
+    if is_raw_image:
+        return "Anuncio (imagen)", "Imagen estática", "Imagen estática"
+    type_label = "Anuncio" if item.media_type == "ad" else "Vídeo"
+    codecs = f"{(item.video_codec or '—').upper()} / {(item.audio_codec or 'sin audio').upper()}"
+    meta_extra = "faststart" if item.faststart else "sin faststart"
+    return type_label, codecs, meta_extra
+
+
 def _render_media_row(item: MediaFile) -> h.Element:
     stage_label = "EMISIÓN" if item.stage == "cast" else "EN BRUTO"
     stage_cls = "badge badge-cast" if item.stage == "cast" else "badge badge-raw"
-    type_label = "Anuncio" if item.media_type == "ad" else "Vídeo"
-    codecs = f"{(item.video_codec or '—').upper()} / {(item.audio_codec or 'sin audio').upper()}"
+    type_label, codecs, meta_extra = _media_row_labels(item)
     resolution = f"{item.width}x{item.height}" if item.width and item.height else "—"
     thumb_el: h.Node = (
         h.img(src=f"/thumbs/{item.id}", alt="", class_="media-thumb", loading="lazy")
@@ -169,7 +179,7 @@ def _render_media_row(item: MediaFile) -> h.Element:
                     h.span(class_=stage_cls)[f"{type_label} · {stage_label}"],
                     h.span[_format_mb(item.file_size)],
                     h.span[resolution],
-                    h.span["faststart" if item.faststart else "sin faststart"],
+                    h.span[meta_extra],
                 ],
             ],
         ],
@@ -299,7 +309,7 @@ def _render_library_toolbar(search: str, active_filter: str, active_sort: str) -
     ]
 
 
-def _render_upload_card(auto_process_default: bool) -> h.Element:
+def _render_upload_card(auto_process_default: bool, default_image_duration: str) -> h.Element:
     return h.div(style="display: none;", **{"data-show": "$libTab == 'upload'"})[
         h.section(class_="card")[
             h.h3(class_="card-title")["Subir Vídeo o Anuncio (streaming hasta 1 GB)"],
@@ -313,13 +323,36 @@ def _render_upload_card(auto_process_default: bool) -> h.Element:
                     name="target_type",
                     class_="select-input",
                     aria_label="Destino de subida",
+                    data_bind="uploadTarget",
                     required=True,
                 )[
                     h.option(value="")["-- Selecciona destino (obligatorio) --"],
                     h.option(value="video")["Vídeo (videos/raw/)"],
-                    h.option(value="ad")["Anuncio (anuncios/raw/)"],
+                    h.option(value="ad")["Anuncio — vídeo o imagen (anuncios/raw/)"],
                 ],
                 h.input(type="file", name="file", class_="text-input", required=True),
+                h.div(
+                    class_="search-group",
+                    style="display: none;",
+                    **{"data-show": "$uploadTarget == 'ad'"},
+                )[
+                    h.input(
+                        id="upload-image-duration",
+                        name="image_duration_sec",
+                        type="text",
+                        inputmode="numeric",
+                        class_="text-input",
+                        placeholder=f"Duración imagen ({default_image_duration}s)",
+                        aria_label="Duración si es imagen (segundos)",
+                        data_osk="numeric",
+                    ),
+                    h.button(
+                        type="button",
+                        class_="icon-btn",
+                        data_osk_trigger="upload-image-duration",
+                        aria_label="Abrir teclado numérico",
+                    )["⌨"],
+                ],
                 h.label(class_="checkbox-row")[
                     h.input(
                         type="checkbox",
@@ -344,6 +377,7 @@ def render_library_page(
     jobs: list[ConversionJob] | None = None,
     active_job: ConversionJob | None = None,
     auto_process_default: bool = False,
+    default_image_duration: str = "10",
     upload_message: str = "",
     search: str = "",
     active_filter: str = "all",
@@ -358,6 +392,7 @@ def render_library_page(
         "sort": active_sort,
         "page": page_data.page,
         "libTab": "catalog",
+        "uploadTarget": "",
         **build_converter_signals(active_job),
     }
     signals_json = json.dumps(signals)
@@ -397,6 +432,6 @@ def render_library_page(
         h.div(style="display: none;", **{"data-show": "$libTab == 'converter'"})[
             render_converter_panel(raw_items, jobs=jobs, active_job=active_job),
         ],
-        _render_upload_card(auto_process_default),
+        _render_upload_card(auto_process_default, default_image_duration),
     ]
     return signals_json, content

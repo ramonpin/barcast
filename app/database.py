@@ -52,6 +52,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "converter_audio_bitrate": "192k",
     "converter_threads": "0",
     "converter_auto_process": "0",
+    "ads_image_duration_sec": "10",
     # Interfaz
     "default_ui_mode": "4_3_touch",
     "osk_auto_open": "1",
@@ -924,6 +925,22 @@ class Database:
                 """,
                 (thumbnail_path, utc_now_iso(), media_id),
             )
+
+    def update_media_duration(self, media_id: int, duration_sec: float) -> MediaFile | None:
+        """Actualiza la duración objetivo/registrada de un medio."""
+        if duration_sec <= 0:
+            raise ValueError("duration_sec debe ser mayor que 0")
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE media_files
+                SET duration_sec = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (float(duration_sec), utc_now_iso(), media_id),
+            )
+            row = conn.execute("SELECT * FROM media_files WHERE id = ?", (media_id,)).fetchone()
+        return _row_to_media(row) if row is not None else None
 
     def delete_media_missing_paths(
         self,

@@ -322,17 +322,62 @@ def _render_ads_advanced_fold(settings: dict[str, str]) -> h.Element:
     ]
 
 
+def _render_ads_quick_upload_card(default_image_duration: str) -> h.Element:
+    return h.section(class_="card")[
+        h.h3(class_="card-title")["Subir anuncio rápido (imagen estática o vídeo)"],
+        h.form(
+            method="post",
+            action="/ads/upload",
+            enctype="multipart/form-data",
+            class_="inline-form",
+        )[
+            h.input(
+                type="file",
+                name="file",
+                accept="image/*,video/*",
+                class_="text-input",
+                required=True,
+            ),
+            h.div(class_="search-group")[
+                h.input(
+                    id="ads-upload-image-duration",
+                    name="image_duration_sec",
+                    type="text",
+                    inputmode="numeric",
+                    class_="text-input",
+                    placeholder=f"Duración imagen ({default_image_duration}s)",
+                    aria_label="Duración si es imagen (segundos)",
+                    data_osk="numeric",
+                ),
+                h.button(
+                    type="button",
+                    class_="icon-btn",
+                    data_osk_trigger="ads-upload-image-duration",
+                    aria_label="Abrir teclado numérico",
+                )["⌨"],
+            ],
+            h.label(class_="checkbox-row")[
+                h.input(type="checkbox", name="auto_process", value="1", checked=True),
+                "Procesar automáticamente al subir",
+            ],
+            h.button(type="submit", class_="btn btn-success")["Subir anuncio"],
+        ],
+    ]
+
+
 def render_ads_page(
     *,
     cast_ads: list[MediaFile],
     settings: dict[str, str],
     state: PlayerStateRow,
     saved: bool = False,
+    upload_message: str = "",
 ) -> tuple[str, h.Node]:
     """Devuelve `(signals_json, content)` para el gestor escalable de anuncios `/ads`."""
     active_count = sum(1 for item in cast_ads if item.active)
     mode = settings.get("ads_mode", "every_n")
     status_text = describe_ad_status(settings, state, active_count)
+    default_image_duration = settings.get("ads_image_duration_sec", "10")
     signals_json = json.dumps(
         {
             "adMode": mode,
@@ -370,6 +415,14 @@ def render_ads_page(
             if saved
             else None
         ),
+        (
+            h.div(class_="info-banner", style="border-color: var(--accent-emerald);")[
+                upload_message
+            ]
+            if upload_message
+            else None
+        ),
+        _render_ads_quick_upload_card(default_image_duration),
         h.div(class_="panel-grid")[
             h.section(class_="card")[
                 h.h3(class_="card-title")["Motor de anuncios"],
@@ -701,6 +754,11 @@ def render_settings_page(
                         "converter_threads",
                         "Hilos FFmpeg (0 = auto)",
                         settings.get("converter_threads", "0"),
+                    ),
+                    _numeric_field(
+                        "ads_image_duration_sec",
+                        "Duración por defecto de imágenes (seg, 1–300)",
+                        settings.get("ads_image_duration_sec", "10"),
                     ),
                     h.div(class_="form-field")[
                         h.label(for_="raw_post_action", class_="form-label")[

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.broadcast import (
+    broadcast_ads_state,
     broadcast_connection_state,
     broadcast_converter_progress,
     broadcast_converter_state,
@@ -247,6 +248,9 @@ def create_app(
             db=db,
             on_progress=lambda job: broadcast_converter_progress(application, job),
             on_jobs_change=lambda: broadcast_converter_state(application),
+            on_media_promoted=lambda media: (
+                broadcast_ads_state(application) if media.media_type == "ad" else None
+            ),
         )
         application.state.converter = converter
         _register_cast_listeners(application)

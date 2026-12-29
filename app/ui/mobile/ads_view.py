@@ -321,17 +321,54 @@ def _render_mobile_ads_advanced_fold(settings: dict[str, str]) -> h.Element:
     ]
 
 
+def _render_mobile_ads_upload_form(default_image_duration: str) -> h.Element:
+    return h.form(
+        method="post",
+        action="/m/ads/upload",
+        enctype="multipart/form-data",
+        class_="m-form",
+    )[
+        h.div(class_="m-field")[
+            h.label(class_="m-label")["Imagen estática o vídeo"],
+            h.input(
+                type="file",
+                name="file",
+                accept="image/*,video/*",
+                class_="m-input",
+                required=True,
+            ),
+        ],
+        h.div(class_="m-field")[
+            h.label(class_="m-label")["Duración si es imagen (seg, opcional)"],
+            h.input(
+                name="image_duration_sec",
+                type="text",
+                inputmode="numeric",
+                class_="m-input",
+                placeholder=f"Por defecto: {default_image_duration}s",
+            ),
+        ],
+        h.label(class_="m-check")[
+            h.input(type="checkbox", name="auto_process", value="1", checked=True),
+            "Procesar automáticamente al subir",
+        ],
+        h.button(type="submit", class_="m-btn m-btn-green m-btn-block")["Subir anuncio"],
+    ]
+
+
 def render_mobile_ads_page(
     *,
     cast_ads: list[MediaFile],
     settings: dict[str, str],
     state: PlayerStateRow,
     saved: bool = False,
+    upload_message: str = "",
 ) -> tuple[str, h.Node]:
-    """Devuelve `(signals_json, content)` para `/m/ads` con pestañas Pool/Reglas."""
+    """Devuelve `(signals_json, content)` para `/m/ads` con pestañas Pool/Reglas/Subir."""
     active_count = sum(1 for ad in cast_ads if ad.active)
     status_text = describe_ad_status(settings, state, active_count)
     mode = settings.get("ads_mode", "every_n")
+    default_image_duration = settings.get("ads_image_duration_sec", "10")
     signals_json = json.dumps(
         {
             "mAdsTab": "pool",
@@ -348,12 +385,13 @@ def render_mobile_ads_page(
             h.p(class_="m-page-sub")[status_text],
         ],
         h.div(class_="m-info")["Reglas guardadas en caliente."] if saved else None,
+        h.div(class_="m-info")[upload_message] if upload_message else None,
         h.button(
             type="button",
             class_="m-btn m-btn-amber m-btn-block",
             **{"data-on:click": "@post('/m/player/inject-ad')"},
         )["★ Inyectar anuncio (al terminar vídeo)"],
-        h.div(class_="m-segmented", role="tablist")[
+        h.div(class_="m-segmented m-segmented-3", role="tablist")[
             h.button(
                 type="button",
                 class_="m-seg-btn",
@@ -370,6 +408,14 @@ def render_mobile_ads_page(
                     "data-on:click": "$mAdsTab = 'rules'",
                 },
             )["Reglas del motor"],
+            h.button(
+                type="button",
+                class_="m-seg-btn",
+                **{
+                    "data-class:is-active": "$mAdsTab == 'upload'",
+                    "data-on:click": "$mAdsTab = 'upload'",
+                },
+            )["Subir"],
         ],
         h.section(class_="m-card", **{"data-show": "$mAdsTab == 'pool'"})[
             _render_mobile_ads_toolbar(),
@@ -380,5 +426,10 @@ def render_mobile_ads_page(
             style="display: none;",
             **{"data-show": "$mAdsTab == 'rules'"},
         )[_render_mobile_ads_rules_form(settings),],
+        h.section(
+            class_="m-card",
+            style="display: none;",
+            **{"data-show": "$mAdsTab == 'upload'"},
+        )[_render_mobile_ads_upload_form(default_image_duration)],
     ]
     return signals_json, content

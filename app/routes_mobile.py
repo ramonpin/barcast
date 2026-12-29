@@ -20,11 +20,15 @@ from app.broadcast import (
     broadcast_player_state,
 )
 from app.chromecast import ChromecastBackend
-from app.converter import ConverterService, save_upload_streaming
+from app.converter import (
+    ConverterService,
+    save_upload_streaming,
+    validate_optional_image_duration,
+)
 from app.database import Database, MediaFile, MediaPage
 from app.events import EventBus
 from app.player import PlayerEngine, describe_ad_status, parse_hhmm
-from app.scanner import ensure_media_directories, scan_all
+from app.scanner import ensure_media_directories, is_image_file, scan_all
 from app.ui.catalog import (
     MOBILE_PAGE_SIZE,
     QUEUE_DEFAULT_WINDOW,
@@ -999,13 +1003,15 @@ def _query_mobile_ads_pool(
 
 
 @router.get("/ads", response_class=HTMLResponse)
-def mobile_ads(request: Request, saved: str = "") -> HTMLResponse:
+def mobile_ads(request: Request, saved: str = "", uploaded: str = "") -> HTMLResponse:
     db = _get_db(request)
+    upload_msg = f"Anuncio subido correctamente: {uploaded}" if uploaded else ""
     signals_json, content = render_mobile_ads_page(
         cast_ads=db.list_media(stage="cast", media_type="ad"),
         settings=db.get_settings(),
         state=db.get_player_state(),
         saved=saved == "1",
+        upload_message=upload_msg,
     )
     return _render_shell(
         request,
@@ -1014,6 +1020,23 @@ def mobile_ads(request: Request, saved: str = "") -> HTMLResponse:
         content=content,
         body_signals=signals_json,
     )
+
+
+@router.post("/ads/upload")
+async def mobile_ads_upload(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    auto_process: str | None = Form(None),
+    image_duration_sec: str = Form(""),
+) -> RedirectResponse:
+    saved_path = await _handle_mobile_upload(
+        request,
+        file=file,
+        target_type="ad",
+        auto_process=auto_process,
+        image_duration_sec=image_duration_sec,
+    )
+    return RedirectResponse(url=f"/m/ads?uploaded={quote(saved_path.name)}", status_code=303)
 
 
 @router.get("/ads/pool")
@@ -1223,6 +1246,7 @@ def mobile_converter(request: Request, uploaded: str = "") -> HTMLResponse:
         jobs=db.list_conversion_jobs(),
         active_job=db.get_active_conversion_job(),
         auto_process_default=settings.get("converter_auto_process", "0") == "1",
+        default_image_duration=settings.get("ads_image_duration_sec", "10"),
         upload_message=upload_msg,
     )
     return _render_shell(
@@ -1234,37 +1258,98 @@ def mobile_converter(request: Request, uploaded: str = "") -> HTMLResponse:
     )
 
 
+async def _handle_mobile_upload(
+    request: Request,
+    *,
+    file: UploadFile,
+    target_type: str,
+    auto_process: str | None,
+    image_duration_sec: str,
+) -> Path:
+    if target_type not in {"video", "ad"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Debes seleccionar un destino obligatorio: 'video' o 'ad'.",
+        )
+    try:
+        custom_duration = validate_optional_image_duration(image_duration_sec)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    db = _get_db(request)
+    settings = db.get_settings()
+    ensure_media_directories(settings)
+    folder_key = "ads_raw_folder" if target_type == "ad" else "videos_raw_folder"
+    try:
+        saved_path = await save_upload_streaming(
+            file,
+            target_dir=Path(settings[folder_key]),
+            allow_images=(target_type == "ad"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await scan_all(db)
+    media = db.get_media_by_filepath(str(saved_path.resolve()))
+    if media is not None and is_image_file(saved_path) and custom_duration is not None:
+        media = db.update_media_duration(media.id, float(custom_duration))
+    if (
+        auto_process == "1"
+        and media is not None
+        and media.stage == "raw"
+        and media.format_status != "error"
+    ):
+        _get_converter(request).enqueue_media(media.id)
+    broadcast_converter_state(request.app)
+    return saved_path
+
+
 @router.post("/converter/upload")
 async def mobile_converter_upload(
     request: Request,
     file: Annotated[UploadFile, File()],
     target_type: str = Form(""),
     auto_process: str | None = Form(None),
+    image_duration_sec: str = Form(""),
 ) -> RedirectResponse:
-    if target_type not in {"video", "ad"}:
-        raise HTTPException(
-            status_code=422,
-            detail="Debes seleccionar un destino obligatorio: 'video' o 'ad'.",
-        )
-    db = _get_db(request)
-    settings = db.get_settings()
-    ensure_media_directories(settings)
-    folder_key = "ads_raw_folder" if target_type == "ad" else "videos_raw_folder"
-    try:
-        saved_path = await save_upload_streaming(file, target_dir=Path(settings[folder_key]))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    await scan_all(db)
-    if auto_process == "1":
-        media = db.get_media_by_filepath(str(saved_path.resolve()))
-        if media is not None and media.stage == "raw" and media.format_status != "error":
-            _get_converter(request).enqueue_media(media.id)
-    broadcast_converter_state(request.app)
+    saved_path = await _handle_mobile_upload(
+        request,
+        file=file,
+        target_type=target_type,
+        auto_process=auto_process,
+        image_duration_sec=image_duration_sec,
+    )
     return RedirectResponse(
         url=f"/m/converter?uploaded={quote(saved_path.name)}",
         status_code=303,
     )
+
+
+@router.post("/converter/media/{media_id}/duration")
+def mobile_converter_image_duration(
+    request: Request,
+    media_id: int,
+    seconds: int | None = None,
+    delta: int | None = None,
+) -> DatastarResponse:
+    try:
+        updated = _get_converter(request).update_raw_image_duration(
+            media_id,
+            seconds=seconds,
+            delta=delta,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    dur_label = int(round(updated.duration_sec or 0))
+    events = _mobile_converter_events(request)
+    events.append(
+        SSE.patch_elements(str(render_toast(f"Duración ajustada a {dur_label}s", mobile=True)))
+    )
+    return DatastarResponse(events)
 
 
 @router.post("/converter/process/{media_id}")

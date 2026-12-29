@@ -26,7 +26,14 @@ VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
+
 IGNORED_SUFFIXES: tuple[str, ...] = (".tmp.mp4", ".upload.tmp", ".part", ".tmp.jpg")
+
+
+def is_image_file(path: Path) -> bool:
+    """Indica si la ruta corresponde a una imagen estática soportada."""
+    return path.suffix.lower() in IMAGE_EXTENSIONS
 
 
 @dataclass(slots=True, frozen=True)
@@ -52,7 +59,7 @@ class ScanSummary:
     errors: int
 
 
-def is_scannable_file(path: Path) -> bool:
+def is_scannable_file(path: Path, *, allow_images: bool = False) -> bool:
     """Filtra archivos multimedia reales ignorando ocultos y temporales."""
     if not path.is_file():
         return False
@@ -62,7 +69,10 @@ def is_scannable_file(path: Path) -> bool:
     lower_name = name.lower()
     if lower_name.endswith(IGNORED_SUFFIXES):
         return False
-    return path.suffix.lower() in VIDEO_EXTENSIONS
+    ext = path.suffix.lower()
+    if ext in VIDEO_EXTENSIONS:
+        return True
+    return allow_images and ext in IMAGE_EXTENSIONS
 
 
 def ensure_media_directories(settings: dict[str, str]) -> None:
@@ -188,6 +198,14 @@ def classify_format_status(
         return "error"
     if stage == "cast":
         return "ready"
+    if is_image_file(path):
+        has_dims = (
+            probe.width is not None
+            and probe.width > 0
+            and probe.height is not None
+            and probe.height > 0
+        )
+        return "needs_conversion" if has_dims else "error"
 
     video_ok = (
         probe.video_codec == "h264"
@@ -208,6 +226,16 @@ def _parse_max_height(raw: str) -> int:
         return value if value > 0 else 1080
     except ValueError:
         return 1080
+
+
+def _parse_image_duration(raw: str | None) -> float:
+    if raw is None:
+        return 10.0
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return 10.0
+    return max(1.0, min(300.0, value))
 
 
 def _friendly_title(path: Path) -> str:
@@ -253,6 +281,41 @@ async def _ensure_thumbnail(
         db.update_media_thumbnail(media_id, thumb_name)
 
 
+def _resolved_probe_duration(
+    probe: ProbeResult | None,
+    *,
+    is_img: bool,
+    default_image_duration: float,
+) -> float | None:
+    if probe is None:
+        return None
+    return default_image_duration if is_img else probe.duration_sec
+
+
+async def _handle_cache_hit(
+    resolved: Path,
+    existing: MediaFile,
+    *,
+    is_img: bool,
+    thumbs_dir: Path,
+    generate_thumbs: bool,
+    db: Database,
+) -> _FileOutcome:
+    if existing.format_status == "error":
+        return _FileOutcome(cached_hit=True, error=True)
+    if generate_thumbs:
+        thumb_seek = 0.0 if is_img else existing.duration_sec
+        await _ensure_thumbnail(
+            resolved,
+            existing.id,
+            thumb_seek,
+            thumbs_dir,
+            db,
+            existing.thumbnail_path,
+        )
+    return _FileOutcome(cached_hit=True)
+
+
 async def _scan_single_file(
     resolved: Path,
     *,
@@ -262,6 +325,7 @@ async def _scan_single_file(
     max_height: int,
     generate_thumbs: bool,
     db: Database,
+    default_image_duration: float = 10.0,
 ) -> _FileOutcome:
     try:
         stat = resolved.stat()
@@ -269,25 +333,27 @@ async def _scan_single_file(
         return _FileOutcome(error=True)
 
     canonical = str(resolved)
+    is_img = is_image_file(resolved)
     existing = db.get_media_by_filepath(canonical)
     if _is_cache_hit(existing, stage, media_type, stat.st_size, stat.st_mtime):
         assert existing is not None
-        if existing.format_status == "error":
-            return _FileOutcome(cached_hit=True, error=True)
-        if generate_thumbs:
-            await _ensure_thumbnail(
-                resolved,
-                existing.id,
-                existing.duration_sec,
-                thumbs_dir,
-                db,
-                existing.thumbnail_path,
-            )
-        return _FileOutcome(cached_hit=True)
+        return await _handle_cache_hit(
+            resolved,
+            existing,
+            is_img=is_img,
+            thumbs_dir=thumbs_dir,
+            generate_thumbs=generate_thumbs,
+            db=db,
+        )
 
     probe = await probe_media(resolved)
     faststart = has_faststart(resolved) if resolved.suffix.lower() in {".mp4", ".m4v"} else False
     status = classify_format_status(resolved, stage, probe, faststart, max_height)
+    duration_sec = _resolved_probe_duration(
+        probe,
+        is_img=is_img,
+        default_image_duration=default_image_duration,
+    )
 
     media = db.upsert_media(
         title=_friendly_title(resolved),
@@ -296,7 +362,7 @@ async def _scan_single_file(
         media_type=media_type,
         file_size=stat.st_size,
         file_mtime=stat.st_mtime,
-        duration_sec=probe.duration_sec if probe else None,
+        duration_sec=duration_sec,
         width=probe.width if probe else None,
         height=probe.height if probe else None,
         video_codec=probe.video_codec if probe else None,
@@ -307,7 +373,7 @@ async def _scan_single_file(
     )
 
     if generate_thumbs and probe is not None:
-        await _ensure_thumbnail(resolved, media.id, probe.duration_sec, thumbs_dir, db)
+        await _ensure_thumbnail(resolved, media.id, 0.0 if is_img else duration_sec, thumbs_dir, db)
 
     return _FileOutcome(probed=True, error=status == "error")
 
@@ -321,15 +387,19 @@ async def _scan_root(
     max_height: int,
     generate_thumbs: bool,
     db: Database,
+    default_image_duration: float = 10.0,
 ) -> ScanSummary:
     seen_paths: set[str] = set()
     scanned = 0
     cached_hits = 0
     probed = 0
     errors = 0
+    allow_images = stage == "raw" and media_type == "ad"
 
     if root.is_dir():
-        entries = sorted(p for p in root.iterdir() if is_scannable_file(p))
+        entries = sorted(
+            p for p in root.iterdir() if is_scannable_file(p, allow_images=allow_images)
+        )
         for entry in entries:
             resolved = entry.resolve()
             seen_paths.add(str(resolved))
@@ -342,6 +412,7 @@ async def _scan_root(
                 max_height=max_height,
                 generate_thumbs=generate_thumbs,
                 db=db,
+                default_image_duration=default_image_duration,
             )
             cached_hits += int(outcome.cached_hit)
             probed += int(outcome.probed)
@@ -364,6 +435,7 @@ async def scan_all(db: Database, *, generate_thumbs: bool = True) -> ScanSummary
 
     thumbs_dir = Path(settings["thumbnails_folder"])
     max_height = _parse_max_height(settings.get("converter_max_height", "1080"))
+    default_image_duration = _parse_image_duration(settings.get("ads_image_duration_sec", "10"))
 
     roots: list[tuple[Path, str, str]] = [
         (Path(settings["videos_cast_folder"]), "cast", "video"),
@@ -382,6 +454,7 @@ async def scan_all(db: Database, *, generate_thumbs: bool = True) -> ScanSummary
             max_height=max_height,
             generate_thumbs=generate_thumbs,
             db=db,
+            default_image_duration=default_image_duration,
         )
         scanned += summary.scanned
         cached_hits += summary.cached_hits
