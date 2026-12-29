@@ -31,3 +31,11 @@ test:
 # Arranque del servidor en desarrollo (accesible en red local)
 run:
     uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Instala el icono SVG y el lanzador en Escritorio y menú de aplicaciones
+install-desktop:
+    ./deploy/install-desktop.sh
+
+# Elimina el icono y los accesos directos instalados
+uninstall-desktop:
+    ./deploy/install-desktop.sh --uninstall

@@ -146,6 +146,10 @@ Para ejecutar BarCast de forma continua en un servidor Linux o Raspberry Pi,
 consulta la guía en [deploy/README.md](deploy/README.md) y la unidad de ejemplo
 [deploy/barcast.service](deploy/barcast.service).
 
+Si prefieres un icono en el escritorio que abra el servidor en una ventana de
+terminal con trazas (y lo detenga al cerrar la ventana), ejecuta
+`just install-desktop` (más detalles en [deploy/README.md](deploy/README.md)).
+
 ## Desarrollo y calidad
 
 El `justfile` agrupa las comprobaciones estándar del proyecto:
