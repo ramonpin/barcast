@@ -67,7 +67,15 @@ def broadcast_player_state(application: FastAPI) -> None:
     if has_desktop:
         bus.publish_signals(signals, channels={"desktop"}, views={"panel"})
         bus.publish_elements(
-            str(render_now_playing_card(status, conn, current_media, ad_status_text=ad_status)),
+            str(
+                render_now_playing_card(
+                    status,
+                    conn,
+                    current_media,
+                    ad_status_text=ad_status,
+                    active_ads_count=active_ads_count,
+                )
+            ),
             channels={"desktop"},
             views={"panel"},
         )

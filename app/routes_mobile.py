@@ -25,6 +25,12 @@ from app.database import Database
 from app.events import EventBus
 from app.player import PlayerEngine, describe_ad_status, parse_hhmm
 from app.scanner import ensure_media_directories, scan_all
+from app.ui.catalog import (
+    MOBILE_PAGE_SIZE,
+    QUEUE_DEFAULT_WINDOW,
+    extract_catalog_query,
+    render_toast,
+)
 from app.ui.desktop.converter_ui import build_converter_signals
 from app.ui.desktop.player_bar import build_player_signals
 from app.ui.mobile.ads_view import render_mobile_ads_page, render_mobile_ads_pool
@@ -34,7 +40,9 @@ from app.ui.mobile.converter_view import (
 )
 from app.ui.mobile.layout import render_mobile_cast_status, render_mobile_shell
 from app.ui.mobile.player_view import (
+    render_mobile_ad_picker_list,
     render_mobile_now_playing,
+    render_mobile_player_catalog,
     render_mobile_player_page,
     render_mobile_queue,
 )
@@ -227,14 +235,24 @@ def mobile_player(request: Request) -> HTMLResponse:
     db = _get_db(request)
     cast = _get_cast(request)
     player = _get_player(request)
+    catalog_page = db.list_media_page(
+        stage="cast",
+        media_type="video",
+        sort="title_asc",
+        page=1,
+        page_size=MOBILE_PAGE_SIZE,
+    )
+    cast_ads = db.list_media(stage="cast", media_type="ad")
+    active_ads_count = sum(1 for ad in cast_ads if ad.active)
     signals_json, content = render_mobile_player_page(
         status=cast.get_media_status(),
         conn=cast.get_connection_state(),
         state=db.get_player_state(),
         current_media=player.get_current_media(),
         queue=db.list_queue(),
-        cast_videos=db.list_media(stage="cast", media_type="video"),
-        active_ads_count=len(db.list_active_cast_ads()),
+        catalog_page=catalog_page,
+        cast_ads=cast_ads,
+        active_ads_count=active_ads_count,
         settings=db.get_settings(),
     )
     return _render_shell(
@@ -246,17 +264,110 @@ def mobile_player(request: Request) -> HTMLResponse:
     )
 
 
+def _read_mobile_picker_filters(
+    request: Request,
+    signals: dict[str, object] | None,
+) -> tuple[str, bool]:
+    raw_search: object | None = None
+    raw_active: object | None = None
+    if isinstance(signals, dict):
+        raw_search = signals.get("mAdPickerSearch")
+        raw_active = signals.get("mAdPickerOnlyActive")
+    if raw_search is None:
+        raw_search = request.query_params.get("mAdPickerSearch") or request.query_params.get(
+            "search"
+        )
+    if raw_active is None:
+        raw_active = request.query_params.get("mAdPickerOnlyActive") or request.query_params.get(
+            "only_active"
+        )
+    search = str(raw_search).strip() if raw_search is not None else ""
+    if isinstance(raw_active, bool):
+        only_active = raw_active
+    else:
+        only_active = str(raw_active or "").strip().lower() in {"1", "true", "yes", "on"}
+    return search, only_active
+
+
+@router.get("/player/catalog")
+def mobile_player_catalog(request: Request, signals: ReadSignals) -> DatastarResponse:
+    query = extract_catalog_query(
+        request,
+        signals if isinstance(signals, dict) else None,
+        search_key="mSearch",
+        letter_key="mLetter",
+        sort_key="mSort",
+        page_key="mPage",
+    )
+    page_data = _get_db(request).list_media_page(
+        stage="cast",
+        media_type="video",
+        search=query.search or None,
+        letter=query.letter or None,
+        sort=query.sort,
+        page=query.page,
+        page_size=MOBILE_PAGE_SIZE,
+    )
+    return DatastarResponse(
+        SSE.patch_elements(str(render_mobile_player_catalog(page_data, active_letter=query.letter)))
+    )
+
+
+@router.get("/player/ads-picker")
+def mobile_ads_picker(request: Request, signals: ReadSignals) -> DatastarResponse:
+    search, only_active = _read_mobile_picker_filters(
+        request,
+        signals if isinstance(signals, dict) else None,
+    )
+    ads = (
+        _get_db(request)
+        .list_media_page(
+            stage="cast",
+            media_type="ad",
+            active=True if only_active else None,
+            search=search or None,
+            sort="title_asc",
+            page=1,
+            page_size=200,
+        )
+        .items
+    )
+    return DatastarResponse(SSE.patch_elements(str(render_mobile_ad_picker_list(ads))))
+
+
+@router.get("/queue/panel")
+def mobile_queue_panel(
+    request: Request,
+    limit: int = QUEUE_DEFAULT_WINDOW,
+    show_played: int = 0,
+) -> DatastarResponse:
+    db = _get_db(request)
+    html = render_mobile_queue(
+        db.list_queue(),
+        db.get_player_state(),
+        db.get_settings(),
+        len(db.list_active_cast_ads()),
+        window_limit=max(0, limit),
+        show_played=show_played == 1,
+    )
+    return DatastarResponse(SSE.patch_elements(str(html)))
+
+
 @router.post("/player/play/{media_id}")
 async def mobile_play_media(request: Request, media_id: int) -> DatastarResponse:
     try:
-        await _get_player(request).play_media_now(media_id)
+        media = await _get_player(request).play_media_now(media_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return DatastarResponse(_mobile_player_events(request))
+    events = _mobile_player_events(request)
+    events.append(
+        SSE.patch_elements(str(render_toast(f"Reproduciendo: {media.title}", mobile=True)))
+    )
+    return DatastarResponse(events)
 
 
 @router.post("/player/next")
@@ -322,25 +433,39 @@ async def mobile_toggle_mute(request: Request) -> DatastarResponse:
 @router.post("/player/inject-ad")
 def mobile_inject_ad(request: Request, ad_id: int | None = None) -> DatastarResponse:
     try:
-        _get_player(request).inject_ad_now(ad_id)
+        item = _get_player(request).inject_ad_now(ad_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return DatastarResponse(_mobile_queue_event(request))
+    return DatastarResponse(
+        [
+            _mobile_queue_event(request),
+            SSE.patch_elements(
+                str(render_toast(f"Anuncio inyectado: {item.media.title}", mobile=True))
+            ),
+        ]
+    )
 
 
 @router.post("/queue/add/{media_id}")
 def mobile_queue_add(request: Request, media_id: int) -> DatastarResponse:
     try:
-        _get_player(request).enqueue_media(media_id)
+        item = _get_player(request).enqueue_media(media_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return DatastarResponse(_mobile_queue_event(request))
+    return DatastarResponse(
+        [
+            _mobile_queue_event(request),
+            SSE.patch_elements(
+                str(render_toast(f"Añadido a la cola: {item.media.title}", mobile=True))
+            ),
+        ]
+    )
 
 
 @router.post("/queue/{item_id}/play")
@@ -360,6 +485,19 @@ async def mobile_queue_play(request: Request, item_id: int) -> DatastarResponse:
 def mobile_queue_remove(request: Request, item_id: int) -> DatastarResponse:
     _get_player(request).remove_queue_item(item_id)
     return DatastarResponse(_mobile_queue_event(request))
+
+
+@router.post("/queue/{item_id}/move-next")
+def mobile_queue_move_next(request: Request, item_id: int) -> DatastarResponse:
+    moved = _get_player(request).move_queue_item_next(item_id)
+    msg = "Movido a siguiente" if moved else "Ya es el siguiente o está en curso"
+    kind = "success" if moved else "info"
+    return DatastarResponse(
+        [
+            _mobile_queue_event(request),
+            SSE.patch_elements(str(render_toast(msg, kind=kind, mobile=True))),
+        ]
+    )
 
 
 @router.post("/queue/shuffle")
@@ -479,7 +617,9 @@ async def mobile_activate_playlist(request: Request, playlist_id: int) -> Datast
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return DatastarResponse(_mobile_player_events(request))
+    events = _mobile_player_events(request)
+    events.append(SSE.patch_elements(str(render_toast("Playlist activada en sala", mobile=True))))
+    return DatastarResponse(events)
 
 
 @router.post("/playlists/{playlist_id}/items")

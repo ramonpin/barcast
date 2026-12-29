@@ -426,3 +426,147 @@ def test_catalog_helpers_toast_shells_and_thumb_cache_control(tmp_path: Path) ->
         resp = client.get(f"/thumbs/{media.id}")
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "public, max-age=3600"
+
+
+def test_panel_and_mobile_initial_html_bounded_and_queue_window(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        videos, _, _ = _seed_scale_dataset(db, tmp_path)
+        queue = db.replace_queue_from_media_ids([v.id for v in videos[:150]])
+        current_item = queue[10]
+        db.update_player_state(
+            current_queue_item_id=current_item.id, current_media_id=videos[10].id
+        )
+
+        desk = client.get("/")
+        assert desk.status_code == 200
+        assert desk.text.count("data-media-id=") == 25
+        assert 'id="panel-cast-search"' in desk.text
+        assert "Raw Clip" not in desk.text
+        assert "Ya reproducidos (10)" in desk.text
+        assert "Ver +50 en cola (+114 restantes)" in desk.text
+
+        exp_desk = client.get("/queue/panel", params={"limit": 75})
+        assert exp_desk.status_code == 200
+        assert "+64 restantes" in exp_desk.text
+        all_desk = client.get("/queue/panel", params={"limit": 0})
+        assert all_desk.status_code == 200
+        assert "Ver +50 en cola" not in all_desk.text
+        assert all_desk.text.count("data-queue-item-id=") == 150
+
+        mob = client.get("/m")
+        assert mob.status_code == 200
+        assert mob.text.count("data-media-id=") == 20
+        assert "osk.js" not in mob.text
+        assert "Elegir anuncio (20)" in mob.text
+        assert "Ya reproducidos (10)" in mob.text
+        assert "+50 restantes (114)" in mob.text
+
+        exp_mob = client.get("/m/queue/panel", params={"limit": 75})
+        assert exp_mob.status_code == 200
+        assert "+50 restantes (64)" in exp_mob.text
+
+
+def test_panel_and_mobile_catalog_endpoints_pagination_az_search_sort(tmp_path: Path) -> None:
+    import json
+
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        _seed_scale_dataset(app.state.db, tmp_path)
+
+        signals_ads = json.dumps(
+            {
+                "panelSearch": "",
+                "panelFilter": "ads",
+                "panelLetter": "",
+                "panelSort": "title_asc",
+                "panelPage": 1,
+            }
+        )
+        r_ads = client.get(
+            "/panel/catalog",
+            params={"datastar": signals_ads},
+            headers={"Datastar-Request": "true"},
+        )
+        assert r_ads.status_code == 200
+        assert "Anuncio 01" in r_ads.text
+        assert "★ Inyectar" in r_ads.text
+        assert "Raw Clip" not in r_ads.text
+        assert 'id="panel-cast-search"' not in r_ads.text
+
+        r_enye = client.get("/panel/catalog", params={"filter": "videos", "letter": "Ñ"})
+        assert r_enye.status_code == 200
+        assert "Ñandú Groove" in r_enye.text
+        assert "Anuncio 01" not in r_enye.text
+
+        r_hash = client.get("/panel/catalog", params={"filter": "all", "letter": "#"})
+        assert r_hash.status_code == 200
+        assert "1984 Synthwave" in r_hash.text
+
+        r_sort = client.get(
+            "/panel/catalog",
+            params={"filter": "videos", "sort": "duration_desc", "page": 2},
+        )
+        assert r_sort.status_code == 200
+        assert "Mostrando 26–50 de 300" in r_sort.text
+
+        m_signals = json.dumps(
+            {"mSearch": "Groove", "mLetter": "Ñ", "mSort": "title_desc", "mPage": 1}
+        )
+        r_mob = client.get(
+            "/m/player/catalog",
+            params={"datastar": m_signals},
+            headers={"Datastar-Request": "true"},
+        )
+        assert r_mob.status_code == 200
+        assert "Ñandú Groove" in r_mob.text
+        assert "Raw Clip" not in r_mob.text
+        assert 'id="mobile-catalog-search"' not in r_mob.text
+
+        r_mob_page = client.get("/m/player/catalog", params={"page": 2})
+        assert r_mob_page.status_code == 200
+        assert "Mostrando 21–40 de 300" in r_mob_page.text
+
+
+def test_queue_move_next_ad_picker_and_toasts_desktop_and_mobile(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        videos, ads, _ = _seed_scale_dataset(db, tmp_path)
+        queue = db.replace_queue_from_media_ids([videos[i].id for i in range(6)])
+        db.update_player_state(current_queue_item_id=queue[0].id, current_media_id=videos[0].id)
+
+        # Move-next escritorio y móvil con toast
+        r_dnext = client.post(f"/queue/{queue[4].id}/move-next")
+        assert r_dnext.status_code == 200
+        assert 'id="barcast-toast"' in r_dnext.text
+        assert "Movido a siguiente" in r_dnext.text
+        assert db.list_queue()[1].id == queue[4].id
+
+        r_mnext = client.post(f"/m/queue/{queue[5].id}/move-next")
+        assert r_mnext.status_code == 200
+        assert 'id="mobile-toast"' in r_mnext.text
+        assert "Movido a siguiente" in r_mnext.text
+        assert db.list_queue()[1].id == queue[5].id
+
+        # Ad picker escritorio y móvil (20 totales / 15 activos / búsqueda)
+        d_all = client.get("/panel/ads-picker")
+        assert d_all.status_code == 200
+        assert d_all.text.count("data-ad-id=") == 20
+
+        d_act = client.get("/panel/ads-picker", params={"only_active": "1"})
+        assert d_act.status_code == 200
+        assert d_act.text.count("data-ad-id=") == 15
+
+        m_search = client.get("/m/player/ads-picker", params={"search": "Anuncio 02"})
+        assert m_search.status_code == 200
+        assert "Anuncio 02" in m_search.text
+        assert m_search.text.count("data-ad-id=") == 1
+
+        # Toasts en acciones de cola, play e inyección
+        assert 'id="barcast-toast"' in client.post(f"/queue/add/{videos[6].id}").text
+        assert 'id="barcast-toast"' in client.post(f"/player/play/{videos[6].id}").text
+        assert 'id="barcast-toast"' in client.post(f"/player/inject-ad?ad_id={ads[1].id}").text
+        assert 'id="mobile-toast"' in client.post(f"/m/queue/add/{videos[7].id}").text
+        assert 'id="mobile-toast"' in client.post(f"/m/player/inject-ad?ad_id={ads[2].id}").text

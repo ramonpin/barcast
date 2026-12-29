@@ -87,10 +87,16 @@ def _read_raw_value(
     request: Request,
     signals: Mapping[str, object] | None,
     key: str,
+    fallback_key: str | None = None,
 ) -> object | None:
     if isinstance(signals, Mapping) and key in signals and signals[key] is not None:
         return signals[key]
-    return request.query_params.get(key)
+    val = request.query_params.get(key)
+    if val is not None:
+        return val
+    if fallback_key is not None:
+        return request.query_params.get(fallback_key)
+    return None
 
 
 def _parse_page(raw: object | None) -> int:
@@ -125,24 +131,26 @@ def extract_catalog_query(
     default_sort: str = "title_asc",
 ) -> CatalogQuery:
     """Extrae y sanea búsqueda, filtro, letra A–Z, ordenación y página desde señales o query."""
-    raw_search = _read_raw_value(request, signals, search_key)
+    raw_search = _read_raw_value(request, signals, search_key, fallback_key="search")
     search = str(raw_search).strip() if raw_search is not None else ""
 
-    raw_filter = _read_raw_value(request, signals, filter_key)
+    raw_filter = _read_raw_value(request, signals, filter_key, fallback_key="filter")
     candidate_filter = str(raw_filter).strip() if raw_filter is not None else default_filter
     filter_val = candidate_filter if candidate_filter in valid_filters else default_filter
 
-    raw_letter = _read_raw_value(request, signals, letter_key)
+    raw_letter = _read_raw_value(request, signals, letter_key, fallback_key="letter")
     candidate_letter = str(raw_letter).strip().upper() if raw_letter is not None else ""
     letter = candidate_letter if candidate_letter in VALID_LETTERS else ""
 
-    raw_sort = _read_raw_value(request, signals, sort_key)
+    raw_sort = _read_raw_value(request, signals, sort_key, fallback_key="sort")
     candidate_sort = str(raw_sort).strip() if raw_sort is not None else default_sort
     sort = candidate_sort if candidate_sort in VALID_SORTS else default_sort
 
-    page = _parse_page(_read_raw_value(request, signals, page_key))
+    page = _parse_page(_read_raw_value(request, signals, page_key, fallback_key="page"))
     hide_added = (
-        _parse_flag(_read_raw_value(request, signals, hide_added_key)) if hide_added_key else False
+        _parse_flag(_read_raw_value(request, signals, hide_added_key, fallback_key="hide_added"))
+        if hide_added_key
+        else False
     )
     return CatalogQuery(
         search=search,
