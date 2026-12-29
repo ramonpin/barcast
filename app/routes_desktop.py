@@ -11,6 +11,7 @@ from datastar_py.sse import DatastarEvent
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.broadcast import broadcast_ads_state
 from app.chromecast import ChromecastBackend, build_mobile_url
 from app.database import Database, MediaFile
 from app.events import EventBus
@@ -461,6 +462,7 @@ def save_ads_settings(
         "ads_schedule_end": ads_schedule_end.strip(),
     }
     _get_db(request).set_settings(updates)
+    broadcast_ads_state(request.app)
     return RedirectResponse(url="/ads?saved=1", status_code=303)
 
 
@@ -473,6 +475,7 @@ def toggle_ad_active(request: Request, media_id: int) -> DatastarResponse:
     if media.stage != "cast" or media.media_type != "ad":
         raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
     db.update_media_ad_options(media.id, active=not media.active)
+    broadcast_ads_state(request.app)
     return DatastarResponse(
         SSE.patch_elements(str(render_ads_pool(db.list_media(stage="cast", media_type="ad"))))
     )
@@ -489,6 +492,7 @@ def set_ad_priority(request: Request, media_id: int, priority: int) -> DatastarR
     if media.stage != "cast" or media.media_type != "ad":
         raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
     db.update_media_ad_options(media.id, ad_priority=priority)
+    broadcast_ads_state(request.app)
     return DatastarResponse(
         SSE.patch_elements(str(render_ads_pool(db.list_media(stage="cast", media_type="ad"))))
     )

@@ -149,3 +149,12 @@ def test_thumbs_and_qr_svg(tmp_path: Path) -> None:
         assert "image/svg+xml" in qr_resp.headers["content-type"]
         assert "<svg" in qr_resp.text
         assert "http://192.168.50.10:8080/m" in qr_resp.text
+
+        # Con chromecast_ip loopback y sin override manual, el QR no usa 127.0.0.1 ni localhost
+        app.state.db.set_settings(
+            {"server_advertise_host": "", "chromecast_ip": "127.0.0.1", "server_port": "8000"}
+        )
+        qr_lan = client.get("/qr.svg")
+        assert qr_lan.status_code == 200
+        assert "http://127.0.0.1:" not in qr_lan.text
+        assert "http://localhost:" not in qr_lan.text

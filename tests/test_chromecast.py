@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from app import chromecast
 from app.chromecast import (
     ConnectionState,
     MediaPlaybackStatus,
     MockChromecastController,
     build_mobile_url,
+    detect_local_ip,
     resolve_advertise_host,
 )
 
@@ -18,6 +20,25 @@ def test_resolve_advertise_host_override_and_udp_fallback() -> None:
     )
     detected = resolve_advertise_host({"server_advertise_host": "", "chromecast_ip": ""})
     assert len(detected.split(".")) == 4
+
+
+def test_mobile_url_never_uses_loopback_when_lan_available(monkeypatch) -> None:
+    monkeypatch.setattr(chromecast, "_udp_probe_ip", lambda host, port: "192.168.1.44")
+
+    assert detect_local_ip("127.0.0.1") == "192.168.1.44"
+    url = build_mobile_url(
+        {
+            "chromecast_ip": "127.0.0.1",
+            "server_advertise_host": "localhost",
+            "server_port": "8000",
+        }
+    )
+    assert url == "http://192.168.1.44:8000/m"
+    assert "localhost" not in url
+    assert "127.0.0.1" not in url
+
+    manual = build_mobile_url({"server_advertise_host": "192.168.1.77", "server_port": "8000"})
+    assert manual == "http://192.168.1.77:8000/m"
 
 
 async def test_mock_chromecast_playback_volume_and_listeners() -> None:

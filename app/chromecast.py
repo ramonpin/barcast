@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import socket
 import time
@@ -92,27 +93,69 @@ class ChromecastBackend(Protocol):
 # ------------------------------------------------------------------
 
 
-def detect_local_ip(target_ip: str | None = None) -> str:
-    """Descubre la IP LAN de salida hacia el Chromecast usando socket UDP (sin tráfico)."""
-    probe_host = target_ip.strip() if target_ip and target_ip.strip() else "8.8.8.8"
-    probe_port = 8009 if (target_ip and target_ip.strip()) else 80
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return True
+    clean = host.strip().lower()
+    if not clean or clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _udp_probe_ip(host: str, port: int) -> str | None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect((probe_host, probe_port))
-            return str(sock.getsockname()[0])
+            sock.connect((host, port))
+            ip = str(sock.getsockname()[0])
     except OSError:
-        return "127.0.0.1"
+        return None
+    return ip if not _is_loopback_host(ip) else None
+
+
+def _fallback_interface_ip() -> str | None:
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return None
+    for info in infos:
+        ip = str(info[4][0])
+        if not _is_loopback_host(ip):
+            return ip
+    return None
+
+
+def detect_local_ip(target_ip: str | None = None) -> str:
+    """Descubre la IP LAN de salida hacia la red actual ignorando loopback."""
+    probes: list[tuple[str, int]] = []
+    if target_ip and not _is_loopback_host(target_ip):
+        probes.append((target_ip.strip(), 8009))
+    probes.extend([("10.255.255.255", 1), ("8.8.8.8", 80), ("192.168.1.1", 80)])
+
+    for probe_host, probe_port in probes:
+        ip = _udp_probe_ip(probe_host, probe_port)
+        if ip is not None:
+            return ip
+
+    fallback = _fallback_interface_ip()
+    return fallback if fallback is not None else "127.0.0.1"
 
 
 def resolve_advertise_host(
     settings: Mapping[str, str],
     target_ip: str | None = None,
+    *,
+    allow_loopback: bool = False,
 ) -> str:
-    """Prioriza `server_advertise_host` manual; si está vacío usa autodetección UDP."""
+    """Prioriza `server_advertise_host` manual; evita loopback salvo que se permita."""
     manual = settings.get("server_advertise_host", "").strip()
-    if manual:
+    if manual and (allow_loopback or not _is_loopback_host(manual)):
         return manual
     fallback_target = target_ip or settings.get("chromecast_ip", "").strip() or None
+    if fallback_target and _is_loopback_host(fallback_target):
+        fallback_target = None
     return detect_local_ip(fallback_target)
 
 
@@ -129,7 +172,7 @@ def build_server_base_url(
     target_ip: str | None = None,
 ) -> str:
     """Construye la URL base anunciada en la red local (ej. `http://192.168.1.10:8000`)."""
-    host = resolve_advertise_host(settings, target_ip=target_ip)
+    host = resolve_advertise_host(settings, target_ip=target_ip, allow_loopback=True)
     port = _resolve_port(settings)
     return f"http://{host}:{port}"
 
@@ -138,8 +181,10 @@ def build_mobile_url(
     settings: Mapping[str, str],
     target_ip: str | None = None,
 ) -> str:
-    """Construye la URL móvil codificada en el código QR."""
-    return f"{build_server_base_url(settings, target_ip=target_ip)}/m"
+    """Construye la URL móvil del QR usando siempre la IP de red actual (no loopback)."""
+    host = resolve_advertise_host(settings, target_ip=target_ip, allow_loopback=False)
+    port = _resolve_port(settings)
+    return f"http://{host}:{port}/m"
 
 
 def _clamp_volume(level: float) -> float:

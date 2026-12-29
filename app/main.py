@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
+from app.broadcast import broadcast_connection_state, broadcast_player_state
 from app.chromecast import (
     ChromecastBackend,
     ConnectionState,
@@ -22,15 +23,10 @@ from app.chromecast import (
 )
 from app.database import Database
 from app.events import EventBus
-from app.player import PlayerEngine, describe_ad_status, run_crash_recovery
+from app.player import PlayerEngine, run_crash_recovery
 from app.routes_desktop import router as desktop_router
+from app.routes_mobile import router as mobile_router
 from app.scanner import ensure_media_directories, scan_all
-from app.ui.desktop.layout import render_topbar_cast_status
-from app.ui.desktop.player_bar import (
-    build_player_signals,
-    render_now_playing_card,
-    render_queue_panel,
-)
 
 STATIC_DIR = Path(__file__).parent / "static"
 STREAM_CHUNK_SIZE = 65536
@@ -167,52 +163,16 @@ def _resolve_thumb_path(db: Database, media_id: int) -> Path:
     return resolved
 
 
-def broadcast_desktop_player_state(application: FastAPI) -> None:
-    """Difunde señales, tarjeta en reproducción y cola al canal `desktop`."""
-    bus: EventBus = application.state.event_bus
-    if bus.subscriber_count(channel="desktop") == 0:
-        return
-    db: Database = application.state.db
-    cast: ChromecastBackend = application.state.chromecast
-    player: PlayerEngine = application.state.player
-
-    status = cast.get_media_status()
-    conn = cast.get_connection_state()
-    state = db.get_player_state()
-    settings = db.get_settings()
-    active_ads_count = len(db.list_active_cast_ads())
-    ad_status = describe_ad_status(settings, state, active_ads_count)
-    current_media = player.get_current_media()
-
-    bus.publish_signals(build_player_signals(status, conn), channels={"desktop"}, views={"panel"})
-    bus.publish_elements(
-        str(render_now_playing_card(status, conn, current_media, ad_status_text=ad_status)),
-        channels={"desktop"},
-        views={"panel"},
-    )
-    bus.publish_elements(
-        str(render_queue_panel(db.list_queue(), state, settings, active_ads_count)),
-        channels={"desktop"},
-        views={"panel"},
-    )
-
-
 def _register_cast_listeners(application: FastAPI) -> None:
-    bus: EventBus = application.state.event_bus
     cast: ChromecastBackend = application.state.chromecast
     player: PlayerEngine = application.state.player
 
     def _on_media_status(status: MediaPlaybackStatus) -> None:
         player.queue_media_status(status)
-        broadcast_desktop_player_state(application)
+        broadcast_player_state(application)
 
     def _on_connection_status(conn: ConnectionState) -> None:
-        bus.publish_elements(str(render_topbar_cast_status(conn)), channels={"desktop"})
-        bus.publish_signals(
-            build_player_signals(cast.get_media_status(), conn),
-            channels={"desktop"},
-            views={"panel"},
-        )
+        broadcast_connection_state(application, conn)
 
     cast.add_media_listener(_on_media_status)
     cast.add_connection_listener(_on_connection_status)
@@ -268,7 +228,7 @@ def create_app(
             db=db,
             chromecast=cast,
             event_bus=application.state.event_bus,
-            on_state_change=lambda: broadcast_desktop_player_state(application),
+            on_state_change=lambda: broadcast_player_state(application),
         )
         application.state.player = player
         _register_cast_listeners(application)
@@ -290,6 +250,7 @@ def create_app(
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     _register_media_routes(application)
     application.include_router(desktop_router)
+    application.include_router(mobile_router)
     return application
 
 

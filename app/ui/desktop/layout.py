@@ -94,7 +94,7 @@ def render_desktop_shell(
                     h.div(class_="brand-icon")["BC"],
                     h.div[
                         h.h1(class_="brand-title")["BarCast"],
-                        h.div(class_="brand-sub")["v0.3 · Terminal de Barra"],
+                        h.div(class_="brand-sub")["v0.4 · Terminal de Barra"],
                     ],
                 ],
                 h.div(class_="mode-switcher", role="group", aria_label="Modo de pantalla")[
@@ -120,7 +120,7 @@ def render_desktop_shell(
             h.main(class_="page-main")[content],
             h.footer(class_="statusbar")[
                 h.span[f"Modo {mode_label} activo · SQLite3 WAL"],
-                h.span["BarCast v0.3 (Fase 3)"],
+                h.span["BarCast v0.4 (Fase 4)"],
             ],
             render_osk(),
         ],

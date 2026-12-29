@@ -391,7 +391,7 @@ def render_player_bar_page(
                 h.div(class_="kv-val qr-url")[mobile_url],
                 h.div(class_="info-banner")[
                     "Escanea este código desde un móvil conectado al WiFi del personal "
-                    "(la interfaz móvil `/m` se completará en la Fase 4)."
+                    "para abrir el mando móvil en vivo."
                 ],
             ]
         ],
