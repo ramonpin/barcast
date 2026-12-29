@@ -193,6 +193,13 @@ def _render_queue_row(item: QueueItem, is_current: bool) -> h.Element:
             h.button(
                 type="button",
                 class_="icon-btn",
+                aria_label="Reproducir desde aquí",
+                title="Reproducir desde aquí",
+                **{"data-on:click": f"@post('/queue/{item.id}/play')"},
+            )["▶"],
+            h.button(
+                type="button",
+                class_="icon-btn",
                 aria_label="Subir en cola",
                 **{"data-on:click": f"@post('/queue/{item.id}/move?direction=-1')"},
             )["↑"],

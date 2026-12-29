@@ -713,7 +713,10 @@ async def player_play_media(request: Request, media_id: int) -> DatastarResponse
 
 @router.post("/player/next")
 async def player_next(request: Request) -> DatastarResponse:
-    await _get_player(request).skip_next()
+    try:
+        await _get_player(request).skip_next()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return DatastarResponse(_player_and_queue_events(request))
 
 
@@ -732,7 +735,10 @@ def player_inject_ad(request: Request, ad_id: int | None = None) -> DatastarResp
 
 @router.post("/player/toggle-pause")
 async def player_toggle_pause(request: Request) -> DatastarResponse:
-    await _get_player(request).toggle_pause()
+    try:
+        await _get_player(request).toggle_pause()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return DatastarResponse(_player_and_queue_events(request))
 
 
@@ -822,6 +828,19 @@ def queue_add(request: Request, media_id: int) -> DatastarResponse:
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return DatastarResponse(_queue_only_event(request))
+
+
+@router.post("/queue/{item_id}/play")
+async def queue_play(request: Request, item_id: int) -> DatastarResponse:
+    try:
+        await _get_player(request).play_queue_item(item_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DatastarResponse(_player_and_queue_events(request))
 
 
 @router.post("/queue/{item_id}/remove")

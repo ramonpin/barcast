@@ -113,3 +113,63 @@ def test_ads_settings_toggle_and_priority(tmp_path: Path) -> None:
         assert app.state.db.get_media_by_id(ad.id).ad_priority == 3
 
         assert client.post(f"/ads/{ad.id}/priority?priority=9").status_code == 422
+
+
+def test_resume_persisted_queue_after_restart_and_play_queue_item(tmp_path: Path) -> None:
+    from app.database import Database
+
+    db_path = tmp_path / "barcast.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.set_settings({"ads_enabled": "0", "server_advertise_host": "127.0.0.1"})
+
+    def _seed(name: str):
+        return db.upsert_media(
+            title=name,
+            filepath=str(tmp_path / f"{name}.mp4"),
+            stage="cast",
+            media_type="video",
+            file_size=100,
+            file_mtime=1.0,
+            duration_sec=120.0,
+            width=1280,
+            height=720,
+            video_codec="h264",
+            pix_fmt="yuv420p",
+            audio_codec="aac",
+            faststart=True,
+            format_status="ready",
+        )
+
+    v1, v2, v3 = _seed("Uno"), _seed("Dos"), _seed("Tres")
+    q1, q2, q3 = db.replace_queue_from_media_ids([v1.id, v2.id, v3.id])
+    db.update_player_state(current_queue_item_id=q2.id, current_media_id=v2.id)
+
+    app = create_app(db_path=db_path, scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        desktop = client.get("/")
+        assert desktop.status_code == 200
+        assert f"/queue/{q2.id}/play" in desktop.text
+
+        mobile = client.get("/m")
+        assert mobile.status_code == 200
+        assert f"/m/queue/{q2.id}/play" in mobile.text
+
+        resumed = client.post("/player/toggle-pause")
+        assert resumed.status_code == 200
+        assert app.state.chromecast.get_media_status().player_state == "PLAYING"
+        assert app.state.db.get_player_state().current_queue_item_id == q2.id
+
+        assert client.post("/player/stop").status_code == 200
+        resumed_m = client.post("/m/player/toggle-pause")
+        assert resumed_m.status_code == 200
+        assert app.state.chromecast.get_media_status().player_state == "PLAYING"
+        assert app.state.db.get_player_state().current_queue_item_id == q2.id
+
+        assert client.post(f"/queue/{q3.id}/play").status_code == 200
+        assert app.state.db.get_player_state().current_queue_item_id == q3.id
+
+        assert client.post(f"/m/queue/{q1.id}/play").status_code == 200
+        assert app.state.db.get_player_state().current_queue_item_id == q1.id
+
+        assert client.post("/queue/9999/play").status_code == 404

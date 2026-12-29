@@ -117,12 +117,20 @@ def _render_queue_item(item: QueueItem, is_current: bool) -> h.Element:
             h.span(class_="m-row-title")[item.media.title],
             h.div(class_="m-row-meta")[h.span[dur], badge],
         ],
-        h.button(
-            type="button",
-            class_="m-btn m-btn-sm",
-            aria_label="Quitar",
-            **{"data-on:click": f"@post('/m/queue/{item.id}/remove')"},
-        )["✕"],
+        h.div(class_="m-actions")[
+            h.button(
+                type="button",
+                class_="m-btn m-btn-sm m-btn-green",
+                aria_label="Reproducir desde aquí",
+                **{"data-on:click": f"@post('/m/queue/{item.id}/play')"},
+            )["▶"],
+            h.button(
+                type="button",
+                class_="m-btn m-btn-sm",
+                aria_label="Quitar",
+                **{"data-on:click": f"@post('/m/queue/{item.id}/remove')"},
+            )["✕"],
+        ],
     ]
 
 

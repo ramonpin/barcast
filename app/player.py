@@ -1178,16 +1178,59 @@ class PlayerEngine:
             await self._restore_base_volume_if_needed()
             await self._advance_to_next_queue_item()
 
+    def _resolve_resume_queue_item(self) -> QueueItem | None:
+        queue = [it for it in self.db.list_queue() if it.media.stage == "cast"]
+        if not queue:
+            return None
+        current_id = self.db.get_player_state().current_queue_item_id
+        if current_id is not None:
+            for item in queue:
+                if item.id == current_id:
+                    return item
+        return queue[0]
+
+    async def _launch_queue_item(self, item: QueueItem) -> QueueItem:
+        if item.media.stage != "cast":
+            raise PermissionError("No se pueden reproducir ni encolar archivos en raw/")
+        self._pending_auto_ads_remaining = 0
+        self._handled_finished_session_id = None
+        self._consecutive_errors = 0
+        is_ad = item.source == "ad_manual" or item.media.media_type == "ad"
+        if is_ad:
+            self.db.update_player_state(videos_since_last_ad=0, last_ad_at=utc_now_iso())
+        await self._launch_media_on_cast(
+            item.media,
+            is_ad=is_ad,
+            queue_item_id=item.id,
+        )
+        return item
+
+    async def play_queue_item(self, item_id: int) -> QueueItem:
+        async with self._lock:
+            item = next((it for it in self.db.list_queue() if it.id == item_id), None)
+            if item is None:
+                raise LookupError("Elemento no encontrado en la cola")
+            return await self._launch_queue_item(item)
+
     async def toggle_pause(self) -> None:
         async with self._lock:
             state = self.chromecast.get_media_status().player_state
             if state == "PLAYING":
                 await self.chromecast.pause()
                 self.fsm_state = PlayerFSMState.PAUSED
+                self._notify_ui()
             elif state == "PAUSED":
                 await self.chromecast.play()
                 self.fsm_state = PlayerFSMState.PLAYING
-            self._notify_ui()
+                self._notify_ui()
+            elif state in {"IDLE", "UNKNOWN"}:
+                target = self._resolve_resume_queue_item()
+                if target is not None:
+                    await self._launch_queue_item(target)
+                else:
+                    self._notify_ui()
+            else:
+                self._notify_ui()
 
     async def stop(self) -> None:
         async with self._lock:

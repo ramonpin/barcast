@@ -8,6 +8,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from app.chromecast import CastQueueItem, MediaPlaybackStatus, MockChromecastController
 from app.database import Database
 from app.events import EventBus
@@ -447,3 +449,70 @@ async def test_ignores_intermediate_loading_idle_and_stale_interrupted(tmp_path:
             )
         )
     assert engine.fsm_state == PlayerFSMState.STOPPED
+
+
+async def test_toggle_pause_resumes_loaded_queue_from_idle(tmp_path: Path) -> None:
+    db = Database(tmp_path / "barcast.db")
+    db.init_schema()
+    db.set_settings({"ads_enabled": "0", "server_advertise_host": "127.0.0.1"})
+
+    cast = _RecordingMockCast()
+    await cast.connect()
+    engine = PlayerEngine(db, cast, EventBus())
+
+    # Cola vacía en IDLE no hace nada
+    await engine.toggle_pause()
+    assert engine.fsm_state == PlayerFSMState.STOPPED
+
+    v1 = _seed_media(db, tmp_path, "V1")
+    v2 = _seed_media(db, tmp_path, "V2")
+    v3 = _seed_media(db, tmp_path, "V3")
+    queue = db.replace_queue_from_media_ids([v1.id, v2.id, v3.id])
+    q1, q2, _ = queue
+
+    # Sin current_queue_item_id arranca desde el primer ítem y precarga el segundo
+    await engine.toggle_pause()
+    assert engine.fsm_state == PlayerFSMState.PLAYING
+    assert cast.get_media_status().player_state == "PLAYING"
+    assert db.get_player_state().current_queue_item_id == q1.id
+    assert f"/stream/{v1.id}?" in cast.load_queue_calls[-1][0].url
+    assert f"/stream/{v2.id}?" in cast.load_queue_calls[-1][1].url
+
+    # Avanzar a V2, detener y reanudar -> retoma en V2 y precarga V3
+    await engine.skip_next()
+    assert db.get_player_state().current_queue_item_id == q2.id
+    await engine.stop()
+    assert engine.fsm_state == PlayerFSMState.STOPPED
+    assert cast.get_media_status().player_state == "IDLE"
+
+    await engine.toggle_pause()
+    assert engine.fsm_state == PlayerFSMState.PLAYING
+    assert cast.get_media_status().player_state == "PLAYING"
+    assert db.get_player_state().current_queue_item_id == q2.id
+    assert f"/stream/{v2.id}?" in cast.load_queue_calls[-1][0].url
+    assert f"/stream/{v3.id}?" in cast.load_queue_calls[-1][1].url
+
+
+async def test_play_queue_item_starts_at_selected_entry(tmp_path: Path) -> None:
+    db = Database(tmp_path / "barcast.db")
+    db.init_schema()
+    db.set_settings({"ads_enabled": "0", "server_advertise_host": "127.0.0.1"})
+
+    v1 = _seed_media(db, tmp_path, "V1")
+    v2 = _seed_media(db, tmp_path, "V2")
+    v3 = _seed_media(db, tmp_path, "V3")
+    _, q2, _ = db.replace_queue_from_media_ids([v1.id, v2.id, v3.id])
+
+    cast = _RecordingMockCast()
+    await cast.connect()
+    engine = PlayerEngine(db, cast, EventBus())
+
+    played = await engine.play_queue_item(q2.id)
+    assert played.id == q2.id
+    assert engine.fsm_state == PlayerFSMState.PLAYING
+    assert db.get_player_state().current_queue_item_id == q2.id
+    assert f"/stream/{v2.id}?" in cast.load_queue_calls[-1][0].url
+    assert f"/stream/{v3.id}?" in cast.load_queue_calls[-1][1].url
+
+    with pytest.raises(LookupError):
+        await engine.play_queue_item(9999)
