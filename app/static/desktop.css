@@ -1373,3 +1373,27 @@ html[data-ui-mode="16_9_mouse"] .panel-grid {
   display: none;
 }
 
+/* ------------------------------------------------------------------
+ * Gestor de anuncios escalable
+ * ------------------------------------------------------------------ */
+
+.ads-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ads-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+[data-ui-mode="16_9_mouse"] .ads-pool-list {
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+

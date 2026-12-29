@@ -951,19 +951,119 @@ def mobile_move_playlist_item(
 # ------------------------------------------------------------------
 
 
+def _read_mobile_signal_or_param(
+    request: Request,
+    signals: dict[str, object] | None,
+    key: str,
+    fallback: str,
+) -> object | None:
+    if isinstance(signals, dict) and key in signals and signals[key] is not None:
+        return signals[key]
+    val = request.query_params.get(key)
+    return val if val is not None else request.query_params.get(fallback)
+
+
+def _query_mobile_ads_pool(
+    db: Database,
+    request: Request,
+    signals: dict[str, object] | None,
+) -> tuple[list[MediaFile], int, int, int]:
+    all_ads = db.list_media(stage="cast", media_type="ad")
+    total_count = len(all_ads)
+    active_count = sum(1 for ad in all_ads if ad.active)
+    total_weight = sum(ad.ad_priority for ad in all_ads if ad.active)
+
+    raw_search = _read_mobile_signal_or_param(request, signals, "mAdSearch", "search")
+    raw_status = _read_mobile_signal_or_param(request, signals, "mAdStatusFilter", "status")
+    raw_prio = _read_mobile_signal_or_param(request, signals, "mAdPriorityFilter", "priority")
+
+    search = str(raw_search).strip() if raw_search is not None else ""
+    status = str(raw_status or "all").strip().lower()
+    active_filter: bool | None = (
+        True if status == "active" else (False if status == "inactive" else None)
+    )
+    prio_str = str(raw_prio or "0").strip()
+    priority_filter = int(prio_str) if prio_str in {"1", "2", "3"} else None
+
+    filtered = db.list_media_page(
+        stage="cast",
+        media_type="ad",
+        active=active_filter,
+        ad_priority=priority_filter,
+        search=search or None,
+        sort="title_asc",
+        page=1,
+        page_size=200,
+    ).items
+    return filtered, total_count, active_count, total_weight
+
+
 @router.get("/ads", response_class=HTMLResponse)
 def mobile_ads(request: Request, saved: str = "") -> HTMLResponse:
     db = _get_db(request)
+    signals_json, content = render_mobile_ads_page(
+        cast_ads=db.list_media(stage="cast", media_type="ad"),
+        settings=db.get_settings(),
+        state=db.get_player_state(),
+        saved=saved == "1",
+    )
     return _render_shell(
         request,
         title="Anuncios",
         active_tab="ads",
-        content=render_mobile_ads_page(
-            cast_ads=db.list_media(stage="cast", media_type="ad"),
-            settings=db.get_settings(),
-            state=db.get_player_state(),
-            saved=saved == "1",
-        ),
+        content=content,
+        body_signals=signals_json,
+    )
+
+
+@router.get("/ads/pool")
+def mobile_ads_pool(request: Request, signals: ReadSignals) -> DatastarResponse:
+    filtered, total_count, active_count, total_weight = _query_mobile_ads_pool(
+        _get_db(request),
+        request,
+        _read_optional_dict(signals),
+    )
+    html = render_mobile_ads_pool(
+        filtered,
+        total_count=total_count,
+        active_count=active_count,
+        total_weight=total_weight,
+    )
+    return DatastarResponse(SSE.patch_elements(str(html)))
+
+
+@router.post("/ads/bulk-toggle")
+def mobile_bulk_toggle_ads(
+    request: Request,
+    signals: ReadSignals,
+    active: int = 1,
+) -> DatastarResponse:
+    db = _get_db(request)
+    enable = active == 1
+    db.set_all_cast_ads_active(enable)
+    broadcast_ads_state(request.app)
+    filtered, total_count, active_count, total_weight = _query_mobile_ads_pool(
+        db,
+        request,
+        _read_optional_dict(signals),
+    )
+    msg = "Todos los anuncios activados" if enable else "Todos los anuncios desactivados"
+    return DatastarResponse(
+        [
+            SSE.patch_elements(
+                str(
+                    render_mobile_ads_pool(
+                        filtered,
+                        total_count=total_count,
+                        active_count=active_count,
+                        total_weight=total_weight,
+                    )
+                )
+            ),
+            SSE.patch_elements(
+                str(render_toast(msg, kind="success" if enable else "info", mobile=True))
+            ),
+        ]
     )
 
 
@@ -1031,24 +1131,52 @@ def mobile_save_ads_settings(
 
 
 @router.post("/ads/{media_id}/toggle")
-def mobile_toggle_ad(request: Request, media_id: int) -> DatastarResponse:
+def mobile_toggle_ad(
+    request: Request,
+    media_id: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
     db = _get_db(request)
     media = db.get_media_by_id(media_id)
     if media is None:
         raise HTTPException(status_code=404, detail="Anuncio no encontrado")
     if media.stage != "cast" or media.media_type != "ad":
         raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
-    db.update_media_ad_options(media.id, active=not media.active)
+    new_active = not media.active
+    db.update_media_ad_options(media.id, active=new_active)
     broadcast_ads_state(request.app)
+    filtered, total_count, active_count, total_weight = _query_mobile_ads_pool(
+        db,
+        request,
+        _read_optional_dict(signals),
+    )
+    msg = "Anuncio activado" if new_active else "Anuncio desactivado"
     return DatastarResponse(
-        SSE.patch_elements(
-            str(render_mobile_ads_pool(db.list_media(stage="cast", media_type="ad")))
-        )
+        [
+            SSE.patch_elements(
+                str(
+                    render_mobile_ads_pool(
+                        filtered,
+                        total_count=total_count,
+                        active_count=active_count,
+                        total_weight=total_weight,
+                    )
+                )
+            ),
+            SSE.patch_elements(
+                str(render_toast(msg, kind="success" if new_active else "info", mobile=True))
+            ),
+        ]
     )
 
 
 @router.post("/ads/{media_id}/priority")
-def mobile_ad_priority(request: Request, media_id: int, priority: int) -> DatastarResponse:
+def mobile_ad_priority(
+    request: Request,
+    media_id: int,
+    priority: int,
+    signals: ReadSignals,
+) -> DatastarResponse:
     if priority not in (1, 2, 3):
         raise HTTPException(status_code=422, detail="Prioridad debe ser 1, 2 o 3")
     db = _get_db(request)
@@ -1059,9 +1187,21 @@ def mobile_ad_priority(request: Request, media_id: int, priority: int) -> Datast
         raise HTTPException(status_code=403, detail="Solo aplica a anuncios en cast/")
     db.update_media_ad_options(media.id, ad_priority=priority)
     broadcast_ads_state(request.app)
+    filtered, total_count, active_count, total_weight = _query_mobile_ads_pool(
+        db,
+        request,
+        _read_optional_dict(signals),
+    )
     return DatastarResponse(
         SSE.patch_elements(
-            str(render_mobile_ads_pool(db.list_media(stage="cast", media_type="ad")))
+            str(
+                render_mobile_ads_pool(
+                    filtered,
+                    total_count=total_count,
+                    active_count=active_count,
+                    total_weight=total_weight,
+                )
+            )
         )
     )
 

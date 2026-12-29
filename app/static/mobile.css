@@ -873,3 +873,10 @@ a {
   gap: 8px;
   margin-bottom: 8px;
 }
+
+.m-ads-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}

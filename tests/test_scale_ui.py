@@ -768,3 +768,80 @@ async def test_library_subtabs_pagination_az_sorts_and_raw_invariant(tmp_path: P
         assert 'id="barcast-toast"' in scan.text
         assert 'id="library-raw-count"' in scan.text
         assert scan.text.count("data-stage=") <= 25
+
+
+async def test_ads_manager_scale_filters_quota_and_bulk_toggle_desktop_and_mobile(
+    tmp_path: Path,
+) -> None:
+    app = create_app(db_path=tmp_path / "barcast.db", scan_on_startup=False, use_mock_cast=True)
+    with TestClient(app) as client:
+        db = app.state.db
+        _, _, raws = _seed_scale_dataset(db, tmp_path)
+        raw_ad = raws[-1]
+
+        # Escritorio /ads
+        page = client.get("/ads")
+        assert page.status_code == 200
+        assert 'id="ads-search"' in page.text
+        assert "Activar todos" in page.text
+        assert "Desactivar todos" in page.text
+        assert "Peso total en bolsa:" in page.text
+        assert "~" in page.text
+        assert "advanced-fold" in page.text
+        assert page.text.count("data-ad-id=") == 20
+        assert "Raw Clip" not in page.text
+
+        p_act = client.get("/ads/pool", params={"status": "active"})
+        assert p_act.status_code == 200
+        assert p_act.text.count("data-ad-id=") == 15
+        assert 'id="ads-search"' not in p_act.text
+
+        p_inact = client.get("/ads/pool", params={"status": "inactive"})
+        assert p_inact.text.count("data-ad-id=") == 5
+
+        p_prio = client.get("/ads/pool", params={"priority": "3"})
+        assert p_prio.status_code == 200
+        assert 0 < p_prio.text.count("data-ad-id=") < 20
+
+        p_srch = client.get("/ads/pool", params={"search": "Anuncio 05"})
+        assert p_srch.text.count("data-ad-id=") == 1
+
+        off_resp = client.post("/ads/bulk-toggle", params={"active": 0})
+        assert off_resp.status_code == 200
+        assert 'id="barcast-toast"' in off_resp.text
+        assert db.list_active_cast_ads() == []
+        raw_after = db.get_media_by_id(raw_ad.id)
+        assert raw_after is not None and raw_after.active is True
+
+        on_resp = client.post("/ads/bulk-toggle", params={"active": 1})
+        assert on_resp.status_code == 200
+        assert len(db.list_active_cast_ads()) == 20
+
+        # Móvil /m/ads
+        m_page = client.get("/m/ads")
+        assert m_page.status_code == 200
+        assert 'id="mobile-ads-search"' in m_page.text
+        assert "Pool de anuncios" in m_page.text
+        assert "Reglas del motor" in m_page.text
+        assert "osk.js" not in m_page.text
+        assert m_page.text.count("data-ad-id=") == 20
+
+        m_srch = client.get("/m/ads/pool", params={"search": "Anuncio 03"})
+        assert m_srch.status_code == 200
+        assert m_srch.text.count("data-ad-id=") == 1
+        assert 'id="mobile-ads-search"' not in m_srch.text
+
+        bus = app.state.event_bus
+        d_sub = bus.subscribe("desktop", "ads")
+        try:
+            m_off = client.post("/m/ads/bulk-toggle", params={"active": 0})
+            assert m_off.status_code == 200
+            assert 'id="mobile-toast"' in m_off.text
+            assert db.list_active_cast_ads() == []
+            assert d_sub.queue.qsize() >= 1
+
+            m_on = client.post("/m/ads/bulk-toggle", params={"active": 1})
+            assert m_on.status_code == 200
+            assert len(db.list_active_cast_ads()) == 20
+        finally:
+            bus.unsubscribe(d_sub)

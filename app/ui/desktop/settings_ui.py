@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from urllib.parse import quote
 
 import htpy as h
@@ -16,7 +17,33 @@ from app.database import MediaFile, PlayerStateRow
 from app.player import describe_ad_status
 
 
-def _render_ad_row(ad: MediaFile) -> h.Element:
+def _ads_summary_stats(all_ads: list[MediaFile]) -> tuple[int, int, int]:
+    total_count = len(all_ads)
+    active_count = sum(1 for item in all_ads if item.active)
+    total_weight = sum(item.ad_priority for item in all_ads if item.active)
+    return total_count, active_count, total_weight
+
+
+def _advanced_rules_summary(settings: dict[str, str]) -> str:
+    parts: list[str] = []
+    if settings.get("ads_shuffle_bag", "1") == "1":
+        parts.append("Bolsa barajada")
+    if settings.get("ads_skip_short_videos_enabled", "1") == "1":
+        parts.append("Sin cortos")
+    if settings.get("ads_volume_adjust_enabled", "1") == "1":
+        parts.append(f"Vol {settings.get('ads_volume_delta_pct', '-12')}%")
+    if settings.get("ads_schedule_enabled", "0") == "1":
+        start = settings.get("ads_schedule_start", "18:00")
+        end = settings.get("ads_schedule_end", "02:30")
+        parts.append(f"Horario {start}–{end}")
+    cd_min = settings.get("ads_cooldown_min", "0")
+    cd_vid = settings.get("ads_cooldown_videos", "0")
+    if cd_min != "0" or cd_vid != "0":
+        parts.append("Cooldown")
+    return " · ".join(parts) if parts else "Por defecto"
+
+
+def _render_ad_row(ad: MediaFile, *, total_weight: int) -> h.Element:
     priority_labels = ((1, "Baja"), (2, "Media"), (3, "Alta"))
     dur = (
         f"{int(ad.duration_sec // 60):02d}:{int(ad.duration_sec % 60):02d}"
@@ -28,12 +55,17 @@ def _render_ad_row(ad: MediaFile) -> h.Element:
         if ad.thumbnail_path
         else h.div(class_="media-thumb thumb-placeholder")["★"]
     )
+    quota_badge: h.Node = None
+    if ad.active and total_weight > 0:
+        quota_pct = round((ad.ad_priority / total_weight) * 100)
+        quota_badge = h.span(class_="badge badge-cast")[f"~{quota_pct}%"]
+
     return h.div(class_="kv-row ad-pool-row", data_ad_id=str(ad.id))[
         h.div(class_="media-lead")[
             thumb,
             h.div[
                 h.div(class_="kv-key")[ad.title],
-                h.div(class_="media-meta")[dur],
+                h.div(class_="media-meta")[h.span[dur], quota_badge],
             ],
         ],
         h.div(class_="header-actions")[
@@ -54,26 +86,98 @@ def _render_ad_row(ad: MediaFile) -> h.Element:
                 type="button",
                 class_="btn btn-amber",
                 **{"data-on:click": f"@post('/player/inject-ad?ad_id={ad.id}')"},
-            )["Inyectar"],
+            )["★ Inyectar"],
         ],
     ]
 
 
-def render_ads_pool(cast_ads: list[MediaFile]) -> h.Element:
-    """Contenedor `#ads-pool-container` parcheable por SSE."""
-    active_count = sum(1 for item in cast_ads if item.active)
+def render_ads_pool(
+    cast_ads: list[MediaFile],
+    *,
+    total_count: int | None = None,
+    active_count: int | None = None,
+    total_weight: int | None = None,
+) -> h.Element:
+    """Contenedor `#ads-pool-container` parcheable por SSE (sin inputs dentro)."""
+    calc_total, calc_active, calc_weight = _ads_summary_stats(cast_ads)
+    eff_total = calc_total if total_count is None else total_count
+    eff_active = calc_active if active_count is None else active_count
+    eff_weight = calc_weight if total_weight is None else total_weight
     return h.div(id="ads-pool-container", class_="form-grid")[
         h.div(class_="media-meta")[
-            h.span(class_="badge badge-raw")[f"{active_count} activos / {len(cast_ads)} en cast/"]
+            h.span(class_="badge badge-raw")[
+                f"{eff_active} activos / {eff_total} totales · Peso total en bolsa: {eff_weight}"
+            ]
         ],
         (
             h.div(class_="empty-state")[
-                "No hay anuncios en media/anuncios/cast/. "
-                "Añade archivos y sincroniza desde Biblioteca."
+                "No hay anuncios en media/anuncios/cast/ que coincidan con el filtro."
             ]
             if not cast_ads
-            else h.div(class_="kv-list")[*[_render_ad_row(ad) for ad in cast_ads]]
+            else h.div(class_="kv-list ads-pool-list")[
+                *[_render_ad_row(ad, total_weight=eff_weight) for ad in cast_ads]
+            ]
         ),
+    ]
+
+
+def _ads_chip(label: str, signal: str, value: str) -> h.Element:
+    return h.button(
+        type="button",
+        class_="filter-chip",
+        **{
+            "data-class:is-active": f"${signal} == '{value}'",
+            "data-on:click": f"${signal} = '{value}'; @get('/ads/pool')",
+        },
+    )[label]
+
+
+def _render_ads_pool_toolbar() -> h.Element:
+    return h.div(class_="ads-toolbar")[
+        h.div(class_="catalog-search-row")[
+            h.input(
+                id="ads-search",
+                type="search",
+                placeholder="Buscar anuncio...",
+                class_="search-input",
+                data_osk="text",
+                data_bind="adSearch",
+                **{"data-on:input__debounce.200ms": "@get('/ads/pool')"},
+            ),
+            h.button(
+                type="button",
+                class_="icon-btn",
+                aria_label="Limpiar búsqueda de anuncios",
+                **{"data-on:click": "$adSearch = ''; @get('/ads/pool')"},
+            )["✕"],
+            h.button(
+                type="button",
+                class_="icon-btn",
+                aria_label="Abrir teclado en pantalla",
+                data_osk_trigger="ads-search",
+            )["⌨"],
+        ],
+        h.div(class_="ads-filter-row")[
+            _ads_chip("Todos", "adStatusFilter", "all"),
+            _ads_chip("Activos", "adStatusFilter", "active"),
+            _ads_chip("Inactivos", "adStatusFilter", "inactive"),
+            _ads_chip("Todas", "adPriorityFilter", "0"),
+            _ads_chip("Alta", "adPriorityFilter", "3"),
+            _ads_chip("Media", "adPriorityFilter", "2"),
+            _ads_chip("Baja", "adPriorityFilter", "1"),
+        ],
+        h.div(class_="header-actions")[
+            h.button(
+                type="button",
+                class_="btn btn-success",
+                **{"data-on:click": "@post('/ads/bulk-toggle?active=1')"},
+            )["Activar todos"],
+            h.button(
+                type="button",
+                class_="btn",
+                **{"data-on:click": "@post('/ads/bulk-toggle?active=0')"},
+            )["Desactivar todos"],
+        ],
     ]
 
 
@@ -107,17 +211,136 @@ def _numeric_field(
     ]
 
 
+def _render_ads_mode_fields(settings: dict[str, str]) -> list[h.Element]:
+    return [
+        h.div(class_="panel-grid", **{"data-show": "$adMode == 'every_n'"})[
+            _numeric_field(
+                "ads_every_n",
+                "Cada N vídeos (every_n)",
+                settings.get("ads_every_n", "3"),
+            ),
+            _numeric_field(
+                "ads_count_per_break",
+                "Anuncios por pausa (K)",
+                settings.get("ads_count_per_break", "1"),
+            ),
+        ],
+        h.div(style="display: none;", **{"data-show": "$adMode == 'interval_min'"})[
+            _numeric_field(
+                "ads_interval_min",
+                "Intervalo (minutos)",
+                settings.get("ads_interval_min", "15"),
+            ),
+        ],
+        h.div(style="display: none;", **{"data-show": "$adMode == 'probability'"})[
+            _numeric_field(
+                "ads_probability",
+                "Probabilidad (%)",
+                settings.get("ads_probability", "25"),
+            ),
+        ],
+    ]
+
+
+def _render_ads_advanced_fold(settings: dict[str, str]) -> h.Element:
+    return h.details(class_="advanced-fold")[
+        h.summary(class_="advanced-fold-summary")[
+            f"Reglas avanzadas · {_advanced_rules_summary(settings)}"
+        ],
+        h.div(class_="form-grid")[
+            h.div(class_="panel-grid")[
+                _numeric_field(
+                    "ads_cooldown_min",
+                    "Cooldown mínimo (min)",
+                    settings.get("ads_cooldown_min", "0"),
+                ),
+                _numeric_field(
+                    "ads_cooldown_videos",
+                    "Cooldown mínimo (vídeos)",
+                    settings.get("ads_cooldown_videos", "0"),
+                ),
+            ],
+            h.label(class_="checkbox-row")[
+                h.input(
+                    type="checkbox",
+                    name="ads_shuffle_bag",
+                    value="1",
+                    checked=settings.get("ads_shuffle_bag", "1") == "1",
+                ),
+                "Bolsa barajada (no repetir hasta agotar ciclo ponderado)",
+            ],
+            h.label(class_="checkbox-row")[
+                h.input(
+                    type="checkbox",
+                    name="ads_skip_short_videos_enabled",
+                    value="1",
+                    checked=settings.get("ads_skip_short_videos_enabled", "1") == "1",
+                ),
+                "Evitar anuncios tras vídeos cortos",
+            ],
+            _numeric_field(
+                "ads_short_video_max_sec",
+                "Duración mínima de vídeo (seg)",
+                settings.get("ads_short_video_max_sec", "120"),
+            ),
+            h.label(class_="checkbox-row")[
+                h.input(
+                    type="checkbox",
+                    name="ads_volume_adjust_enabled",
+                    value="1",
+                    checked=settings.get("ads_volume_adjust_enabled", "1") == "1",
+                ),
+                "Ajustar volumen relativo durante anuncios (restaura al terminar)",
+            ],
+            _numeric_field(
+                "ads_volume_delta_pct",
+                "Delta de volumen (% ej. -12)",
+                settings.get("ads_volume_delta_pct", "-12"),
+            ),
+            h.label(class_="checkbox-row")[
+                h.input(
+                    type="checkbox",
+                    name="ads_schedule_enabled",
+                    value="1",
+                    checked=settings.get("ads_schedule_enabled", "0") == "1",
+                ),
+                "Restringir a horario comercial (admite cruce de medianoche)",
+            ],
+            h.div(class_="panel-grid")[
+                _numeric_field(
+                    "ads_schedule_start",
+                    "Inicio (HH:MM)",
+                    settings.get("ads_schedule_start", "18:00"),
+                ),
+                _numeric_field(
+                    "ads_schedule_end",
+                    "Fin (HH:MM)",
+                    settings.get("ads_schedule_end", "02:30"),
+                ),
+            ],
+        ],
+    ]
+
+
 def render_ads_page(
     *,
     cast_ads: list[MediaFile],
     settings: dict[str, str],
     state: PlayerStateRow,
     saved: bool = False,
-) -> h.Node:
-    """Renderiza el configurador completo en caliente y el pool de anuncios."""
+) -> tuple[str, h.Node]:
+    """Devuelve `(signals_json, content)` para el gestor escalable de anuncios `/ads`."""
     active_count = sum(1 for item in cast_ads if item.active)
     mode = settings.get("ads_mode", "every_n")
     status_text = describe_ad_status(settings, state, active_count)
+    signals_json = json.dumps(
+        {
+            "adMode": mode,
+            "adSearch": "",
+            "adStatusFilter": "all",
+            "adPriorityFilter": "0",
+        }
+    )
 
     modes: tuple[tuple[str, str, str], ...] = (
         ("every_n", "Frecuencia fija", "Reproducir K anuncios cada N vídeos."),
@@ -126,7 +349,7 @@ def render_ads_page(
         ("manual_only", "Solo manual / bajo demanda", "Desactiva inserciones automáticas."),
     )
 
-    return [
+    content: list[h.Node] = [
         h.div(class_="page-header")[
             h.div[
                 h.h2(class_="page-title")["Gestor de Anuncios"],
@@ -165,13 +388,15 @@ def render_ads_page(
                         h.div(class_="mode-radio-list")[
                             *[
                                 h.label(
-                                    class_="radio-card is-active" if mode == val else "radio-card"
+                                    class_="radio-card is-active" if mode == val else "radio-card",
+                                    **{"data-class:is-active": f"$adMode == '{val}'"},
                                 )[
                                     h.input(
                                         type="radio",
                                         name="ads_mode",
                                         value=val,
                                         checked=mode == val,
+                                        data_bind="adMode",
                                     ),
                                     h.div[
                                         h.div(class_="kv-key")[title],
@@ -182,105 +407,19 @@ def render_ads_page(
                             ]
                         ],
                     ],
-                    h.div(class_="panel-grid")[
-                        _numeric_field(
-                            "ads_every_n",
-                            "Cada N vídeos (every_n)",
-                            settings.get("ads_every_n", "3"),
-                        ),
-                        _numeric_field(
-                            "ads_count_per_break",
-                            "Anuncios por pausa (K)",
-                            settings.get("ads_count_per_break", "1"),
-                        ),
-                        _numeric_field(
-                            "ads_interval_min",
-                            "Intervalo (minutos)",
-                            settings.get("ads_interval_min", "15"),
-                        ),
-                        _numeric_field(
-                            "ads_probability",
-                            "Probabilidad (%)",
-                            settings.get("ads_probability", "25"),
-                        ),
-                        _numeric_field(
-                            "ads_cooldown_min",
-                            "Cooldown mínimo (min)",
-                            settings.get("ads_cooldown_min", "0"),
-                        ),
-                        _numeric_field(
-                            "ads_cooldown_videos",
-                            "Cooldown mínimo (vídeos)",
-                            settings.get("ads_cooldown_videos", "0"),
-                        ),
-                    ],
-                    h.label(class_="checkbox-row")[
-                        h.input(
-                            type="checkbox",
-                            name="ads_shuffle_bag",
-                            value="1",
-                            checked=settings.get("ads_shuffle_bag", "1") == "1",
-                        ),
-                        "Bolsa barajada (no repetir hasta agotar ciclo ponderado)",
-                    ],
-                    h.label(class_="checkbox-row")[
-                        h.input(
-                            type="checkbox",
-                            name="ads_skip_short_videos_enabled",
-                            value="1",
-                            checked=settings.get("ads_skip_short_videos_enabled", "1") == "1",
-                        ),
-                        "Evitar anuncios tras vídeos cortos",
-                    ],
-                    _numeric_field(
-                        "ads_short_video_max_sec",
-                        "Duración mínima de vídeo (seg)",
-                        settings.get("ads_short_video_max_sec", "120"),
-                    ),
-                    h.label(class_="checkbox-row")[
-                        h.input(
-                            type="checkbox",
-                            name="ads_volume_adjust_enabled",
-                            value="1",
-                            checked=settings.get("ads_volume_adjust_enabled", "1") == "1",
-                        ),
-                        "Ajustar volumen relativo durante anuncios (restaura al terminar)",
-                    ],
-                    _numeric_field(
-                        "ads_volume_delta_pct",
-                        "Delta de volumen (% ej. -12)",
-                        settings.get("ads_volume_delta_pct", "-12"),
-                    ),
-                    h.label(class_="checkbox-row")[
-                        h.input(
-                            type="checkbox",
-                            name="ads_schedule_enabled",
-                            value="1",
-                            checked=settings.get("ads_schedule_enabled", "0") == "1",
-                        ),
-                        "Restringir a horario comercial (admite cruce de medianoche)",
-                    ],
-                    h.div(class_="panel-grid")[
-                        _numeric_field(
-                            "ads_schedule_start",
-                            "Inicio (HH:MM)",
-                            settings.get("ads_schedule_start", "18:00"),
-                        ),
-                        _numeric_field(
-                            "ads_schedule_end",
-                            "Fin (HH:MM)",
-                            settings.get("ads_schedule_end", "02:30"),
-                        ),
-                    ],
-                    h.div[h.button(type="submit", class_="btn btn-primary")["Guardar reglas"],],
+                    *_render_ads_mode_fields(settings),
+                    _render_ads_advanced_fold(settings),
+                    h.div[h.button(type="submit", class_="btn btn-primary")["Guardar reglas"]],
                 ],
             ],
             h.section(class_="card")[
                 h.h3(class_="card-title")["Pool de anuncios (anuncios/cast/)"],
+                _render_ads_pool_toolbar(),
                 render_ads_pool(cast_ads),
             ],
         ],
     ]
+    return signals_json, content
 
 
 def _render_device_row(dev: CastDeviceInfo, conn: ConnectionState) -> h.Element:
